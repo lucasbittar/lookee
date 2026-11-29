@@ -26,6 +26,9 @@ type Query struct {
 	IMDbID  string
 	Season  int
 	Episode int
+	// Candidates are titles typed words seem to name, for sources that look titles up by
+	// IMDb id (Stremio add-ons). Only set for typed searches.
+	Candidates []Candidate
 }
 
 // Result is one torrent found by a provider.
@@ -160,7 +163,30 @@ var httpClient = &http.Client{Timeout: 20 * time.Second}
 
 func getBody(ctx context.Context, u string) ([]byte, error) { return getBodyAs(ctx, u, "lookee/0.1") }
 
+// StatusError is a response other than 200 OK.
+type StatusError struct{ Code int }
+
+func (e StatusError) Error() string { return fmt.Sprintf("HTTP %d", e.Code) }
+
+// getBodyAs fetches u. A request that fails on the network (not with an HTTP status) is
+// tried once more after a moment: on the Mi Box's WiFi, single requests drop.
 func getBodyAs(ctx context.Context, u, agent string) ([]byte, error) {
+	body, err := getOnce(ctx, u, agent)
+	var status StatusError
+	if err == nil || errors.As(err, &status) || ctx.Err() != nil {
+		return body, err
+	}
+	select {
+	case <-ctx.Done():
+		return nil, err
+	case <-time.After(retryPause):
+	}
+	return getOnce(ctx, u, agent)
+}
+
+var retryPause = time.Second
+
+func getOnce(ctx context.Context, u, agent string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
@@ -172,7 +198,7 @@ func getBodyAs(ctx context.Context, u, agent string) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+		return nil, StatusError{resp.StatusCode}
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 }
@@ -391,66 +417,6 @@ func (p Torznab) Search(ctx context.Context, q Query) ([]Result, error) {
 		if r.Magnet != "" {
 			out = append(out, r)
 		}
-	}
-	return out, nil
-}
-
-// ---- Stremio add-on (stream resource) ----
-
-// Stremio queries a Stremio add-on's stream endpoint, e.g. BaseURL "https://addon.example/…"
-// → …/stream/movie/tt0111161.json or …/stream/series/tt0944947:1:1.json.
-type Stremio struct {
-	Label   string
-	BaseURL string
-}
-
-func (p Stremio) Name() string {
-	if p.Label != "" {
-		return p.Label
-	}
-	return "stremio"
-}
-
-var reSeeders = regexp.MustCompile(`👤\s*(\d+)`)
-
-func (p Stremio) Search(ctx context.Context, q Query) ([]Result, error) {
-	if q.IMDbID == "" {
-		return nil, nil
-	}
-	path := "/stream/movie/" + q.IMDbID + ".json"
-	if q.Kind == "tv" {
-		path = fmt.Sprintf("/stream/series/%s:%d:%d.json", q.IMDbID, max(q.Season, 1), max(q.Episode, 1))
-	}
-	body, err := getBody(ctx, join(strings.TrimSuffix(p.BaseURL, "/manifest.json"), path))
-	if err != nil {
-		return nil, err
-	}
-	var resp struct {
-		Streams []struct {
-			Name     string `json:"name"`
-			Title    string `json:"title"`
-			InfoHash string `json:"infoHash"`
-			FileIdx  *int   `json:"fileIdx"`
-		} `json:"streams"`
-	}
-	if err := json.Unmarshal(body, &resp); err != nil {
-		return nil, err
-	}
-	var out []Result
-	for _, s := range resp.Streams {
-		if s.InfoHash == "" {
-			continue
-		}
-		title := strings.SplitN(s.Title, "\n", 2)[0]
-		r := Result{Provider: p.Name(), Title: title, Quality: QualityOf(s.Name + " " + s.Title),
-			InfoHash: s.InfoHash, Magnet: MagnetFromHash(s.InfoHash, title), FileIndex: -1}
-		if s.FileIdx != nil {
-			r.FileIndex = *s.FileIdx
-		}
-		if m := reSeeders.FindStringSubmatch(s.Title); m != nil {
-			r.Seeders, _ = strconv.Atoi(m[1])
-		}
-		out = append(out, r)
 	}
 	return out, nil
 }

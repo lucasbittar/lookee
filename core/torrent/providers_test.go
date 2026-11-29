@@ -5,7 +5,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -157,5 +159,70 @@ func TestMirrorsFallBackInOrder(t *testing.T) {
 	all := Mirrors{countingProvider{name: "eztv", err: errors.New("down"), hits: &d}, countingProvider{name: "eztv", err: errors.New("gone"), hits: &d}}
 	if _, err := all.Search(context.Background(), Query{}); err == nil || !strings.Contains(err.Error(), "all 2 mirrors failed") || !strings.Contains(err.Error(), "gone") {
 		t.Fatalf("all failing: %v", err)
+	}
+}
+
+// A typed search asks the add-on's search catalog and the titles TMDB matched (candidates),
+// skips series matches (they need an episode) and labels results with the add-on's name.
+func TestStremioTypedSearch(t *testing.T) {
+	var mu sync.Mutex
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/tok/manifest.json":
+			w.Write([]byte(`{"name":"Fake Add-on","types":["movie","series"],
+				"resources":["catalog",{"name":"stream","types":["movie","series"],"idPrefixes":["tt","fk:"]}],
+				"catalogs":[{"type":"movie","id":"new"},{"type":"movie","id":"top","extra":[{"name":"search"}]}]}`))
+		case "/tok/catalog/movie/top/search=big buck.json":
+			w.Write([]byte(`{"metas":[{"id":"fk:1","type":"movie","name":"Big Buck"},{"id":"fk:2","type":"series"},{"id":"other:3","type":"movie"}]}`))
+		case "/tok/stream/movie/fk:1.json":
+			w.Write([]byte(`{"streams":[{"name":"FA 1080p","title":"Big.Buck.1080p\n👤 9 💾 1.5 GB ⚙️ site","infoHash":"` + hashA + `"}]}`))
+		case "/tok/stream/movie/tt0001.json":
+			w.Write([]byte(`{"streams":[{"name":"FA","title":"Big Buck 720p\n👤 3","infoHash":"` + hashB + `"},{"name":"web","url":"https://x"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	p := Stremio{Label: "addon1", BaseURL: srv.URL + "/tok/manifest.json"}
+	res, err := p.Search(context.Background(), Query{Kind: "movie", Title: "big buck", Candidates: []Candidate{{Kind: "movie", IMDbID: "tt0001"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Slice(res, func(i, j int) bool { return res[i].Seeders > res[j].Seeders })
+	if len(res) != 2 || res[0].Provider != "Fake Add-on" || res[0].Size != 1610612736 || res[0].Quality != "1080p" || res[1].InfoHash != hashB {
+		t.Fatalf("res = %+v", res)
+	}
+	for _, p := range paths {
+		if strings.Contains(p, "fk:2") || strings.Contains(p, "other:3") || strings.Contains(p, "/catalog/movie/new") {
+			t.Fatalf("asked %s (series match, unsupported id prefix or a catalog without search)", p)
+		}
+	}
+}
+
+// Without the words or a manifest, an add-on adds nothing to a typed search and doesn't fail it.
+func TestStremioTypedSearchWithoutCatalog(t *testing.T) {
+	srv := serve(t, map[string]string{"/stream/movie/tt0002.json": `{"streams":[{"title":"X\n👤 1","infoHash":"` + hashA + `"}]}`})
+	res, err := Stremio{BaseURL: srv.URL}.Search(context.Background(), Query{Title: "x", Candidates: []Candidate{{Kind: "movie", IMDbID: "tt0002"}}})
+	if err != nil || len(res) != 1 || res[0].Provider != "stremio" {
+		t.Fatalf("res %+v, err %v", res, err)
+	}
+	if res, err := (Stremio{BaseURL: srv.URL}).Search(context.Background(), Query{Title: "x"}); err == nil || len(res) != 0 {
+		t.Fatalf("no candidates, no manifest: res %+v, err %v", res, err)
+	}
+}
+
+func TestStremioInstallLink(t *testing.T) {
+	for in, want := range map[string]string{
+		"stremio://addon.example/tok/manifest.json": "https://addon.example/tok",
+		"https://addon.example/manifest.json":       "https://addon.example",
+		"https://addon.example/":                    "https://addon.example",
+	} {
+		if got := (Stremio{BaseURL: in}).base(); got != want {
+			t.Errorf("base(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

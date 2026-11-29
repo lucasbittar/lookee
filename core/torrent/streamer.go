@@ -17,6 +17,7 @@ import (
 	"time"
 
 	atorrent "github.com/anacrolix/torrent"
+	"github.com/anacrolix/torrent/metainfo"
 	"github.com/anacrolix/torrent/storage"
 
 	"github.com/lucasbittar/lookee/core/scanner"
@@ -29,8 +30,12 @@ const (
 	DefaultBufferBytes = 8 << 20  // contiguous bytes at the start needed before "ready"
 	sessionDirPrefix   = "stream-"
 	metadataTimeout    = 90 * time.Second
-	edgePieces         = 2 // pieces fetched up front at each end of the file (MP4 moov / MKV cues)
+	maxRemembered      = 64 // peer addresses kept for redialing
+	edgePieces         = 2  // pieces fetched up front at each end of the file (MP4 moov / MKV cues)
 )
+
+// redialEvery is how often dropped peers are dialed again (a variable for tests).
+var redialEvery = 10 * time.Second
 
 // ErrNoVideo is returned when a torrent contains no playable video file.
 var ErrNoVideo = errors.New("torrent has no video file")
@@ -76,12 +81,16 @@ type Session struct {
 	server *loopback.Server
 	start  time.Time
 
-	mu        sync.Mutex
-	stats     Stats
-	lastBytes int64
-	lastTick  time.Time
-	stopOnce  sync.Once
-	done      chan struct{}
+	mu         sync.Mutex
+	stats      Stats
+	onStats    func(Stats)
+	lastBytes  int64
+	lastTick   time.Time
+	maxPeers   int
+	remembered map[string]netip.AddrPort // every peer that connected, to dial again after a drop
+	lastRedial time.Time
+	stopOnce   sync.Once
+	done       chan struct{}
 }
 
 // Start adds a magnet link (or a path to a .torrent file), waits for its metadata, picks
@@ -111,7 +120,7 @@ func Start(ctx context.Context, cfg Config, source string, fileIndex int, onStat
 		return nil, err
 	}
 
-	s := &Session{cfg: cfg, dir: dir, start: time.Now(), done: make(chan struct{})}
+	s := &Session{cfg: cfg, dir: dir, start: time.Now(), done: make(chan struct{}), onStats: onStats, remembered: map[string]netip.AddrPort{}}
 	s.stats = Stats{State: "metadata", CacheDir: dir, FileIndex: -1}
 	fail := func(err error) (*Session, error) {
 		s.Stop()
@@ -159,15 +168,22 @@ func Start(ctx context.Context, cfg Config, source string, fileIndex int, onStat
 		s.tor.AddPeers([]atorrent.PeerInfo{{Addr: ap, Trusted: true}})
 	}
 
-	go s.reportLoop(onStats)
+	go s.reportLoop()
 
 	mctx, cancel := context.WithTimeout(ctx, metadataTimeout)
 	defer cancel()
 	select {
 	case <-s.tor.GotInfo():
 	case <-mctx.Done():
+		peers := s.Seen()
+		if cfg.Logger != nil {
+			cfg.Logger.Info("stream metadata wait ended", "peers", peers, "waited", time.Since(s.start).Round(time.Second).String(), "cancelled", ctx.Err() != nil)
+		}
 		if ctx.Err() != nil {
 			return fail(ctx.Err())
+		}
+		if peers == 0 {
+			return fail(errors.New("nobody is sharing this torrent right now: no peers found"))
 		}
 		return fail(errors.New("no peers sent the torrent metadata in time"))
 	}
@@ -217,12 +233,19 @@ func (s *Session) open(ctx context.Context) (io.ReadSeekCloser, error) {
 func (s *Session) prefetchStart() {
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() { <-s.done; cancel() }()
+	// The file is read once, under the lock: Stop clears it, and may already have.
+	s.mu.Lock()
+	f := s.file
+	s.mu.Unlock()
+	if f == nil {
+		return
+	}
 	r, err := s.open(ctx)
 	if err != nil {
 		return
 	}
 	defer r.Close()
-	_, _ = io.CopyN(io.Discard, r, min(s.cfg.BufferBytes, s.file.Length()))
+	_, _ = io.CopyN(io.Discard, r, min(s.cfg.BufferBytes, f.Length()))
 }
 
 // URL is the loopback address the player should open.
@@ -237,6 +260,23 @@ func (s *Session) Stats() Stats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.stats
+}
+
+// InfoHash identifies the torrent (lowercase hex).
+func (s *Session) InfoHash() string { return s.tor.InfoHash().HexString() }
+
+// Seen is the most peers connected at once so far.
+func (s *Session) Seen() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.maxPeers
+}
+
+// SetOnStats replaces the stats callback, for a session picked up again by a new start.
+func (s *Session) SetOnStats(f func(Stats)) {
+	s.mu.Lock()
+	s.onStats = f
+	s.mu.Unlock()
 }
 
 // Done is closed when the session has stopped.
@@ -264,22 +304,65 @@ func (s *Session) Stop() {
 	})
 }
 
-func (s *Session) reportLoop(onStats func(Stats)) {
+func (s *Session) reportLoop() {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	for {
 		select {
 		case <-s.done:
-			if onStats != nil {
-				onStats(s.Stats())
+			if f := s.callback(); f != nil {
+				f(s.Stats())
 			}
 			return
 		case now := <-tick.C:
 			st := s.sample(now)
-			if onStats != nil {
-				onStats(st)
+			s.redial(now)
+			if f := s.callback(); f != nil {
+				f(st)
 			}
 		}
+	}
+}
+
+func (s *Session) callback() func(Stats) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.onStats
+}
+
+// redial remembers every connected peer and, every few seconds, dials again the ones that
+// dropped. Small swarms often have one seeder, and on a weak WiFi link its connection drops;
+// the torrent library forgets a dropped peer until the next tracker announce, minutes later.
+func (s *Session) redial(now time.Time) {
+	connected := map[string]bool{}
+	for _, pc := range s.tor.PeerConns() {
+		addr := pc.RemoteAddr.String()
+		connected[addr] = true
+		if ap, err := netip.ParseAddrPort(addr); err == nil {
+			s.mu.Lock()
+			if len(s.remembered) < maxRemembered {
+				s.remembered[addr] = ap
+			}
+			s.mu.Unlock()
+		}
+	}
+	s.mu.Lock()
+	if now.Sub(s.lastRedial) < redialEvery {
+		s.mu.Unlock()
+		return
+	}
+	var again []atorrent.PeerInfo
+	for addr, ap := range s.remembered {
+		if !connected[addr] {
+			again = append(again, atorrent.PeerInfo{Addr: ap, Trusted: true})
+		}
+	}
+	if len(again) > 0 {
+		s.lastRedial = now
+	}
+	s.mu.Unlock()
+	if len(again) > 0 {
+		s.tor.AddPeers(again)
 	}
 }
 
@@ -296,6 +379,7 @@ func (s *Session) sample(now time.Time) Stats {
 	}
 	s.lastBytes, s.lastTick = read, now
 	s.stats.Peers = ts.ActivePeers
+	s.maxPeers = max(s.maxPeers, ts.ActivePeers)
 	s.stats.Seeders = ts.ConnectedSeeders
 	s.stats.ElapsedSeconds = int(now.Sub(s.start).Seconds())
 	if s.file != nil {
@@ -383,4 +467,21 @@ func SweepCache(cacheRoot string) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// SourceKey is the info hash a magnet link or .torrent file names (lowercase hex), so a
+// stream can be matched to one already running. It is "" when the source can't be read.
+func SourceKey(source string) string {
+	if strings.HasPrefix(source, "magnet:") {
+		m, err := metainfo.ParseMagnetUri(source)
+		if err != nil {
+			return ""
+		}
+		return strings.ToLower(m.InfoHash.HexString())
+	}
+	mi, err := metainfo.LoadFromFile(source)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(mi.HashInfoBytes().HexString())
 }

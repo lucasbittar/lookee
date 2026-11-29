@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -48,10 +49,25 @@ func (p SearchPage) Search(ctx context.Context, q Query) ([]Result, error) {
 		return nil, errors.New("the address needs {query} where the search words go")
 	}
 	// In a path the words are path-escaped; after "?" they are query-escaped.
-	esc := url.PathEscape(words)
+	inQuery := false
 	if i := strings.Index(p.Template, "?"); i >= 0 && i < strings.Index(p.Template, "{query}") {
+		inQuery = true
+	}
+	esc := url.PathEscape(words)
+	if inQuery {
 		esc = url.QueryEscape(words)
 	}
+	res, err := p.fetch(ctx, esc)
+	// Many sites spell searches in the path as slugs ("bryan-adams") and answer 404 to
+	// "bryan%20adams".
+	var status StatusError
+	if errors.As(err, &status) && status.Code == http.StatusNotFound && !inQuery && strings.ContainsAny(words, " \t") {
+		return p.fetch(ctx, url.PathEscape(strings.Join(strings.Fields(words), "-")))
+	}
+	return res, err
+}
+
+func (p SearchPage) fetch(ctx context.Context, esc string) ([]Result, error) {
 	u := strings.ReplaceAll(p.Template, "{query}", esc)
 	base, err := url.Parse(u)
 	if err != nil {

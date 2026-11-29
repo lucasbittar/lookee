@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
@@ -26,6 +27,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -218,9 +220,15 @@ fun DiscoverScreen() {
 private fun DiscoverRow(title: String, items: List<DiscoverItem>, open: (DiscoverItem) -> Unit) {
     Column {
         RowTitle(title, inset = ScreenInset)
-        LazyRow(Modifier.focusRestorer(), horizontalArrangement = Arrangement.spacedBy(16.dp), contentPadding = RowPadding) {
-            items(items, key = { "${it.kind}/${it.id}" }) { item ->
+        // Entering the row from above (the search box sits at the right) lands on the first
+        // card, not on whichever card is under the box. New results get a fresh row, scrolled
+        // to the start, with nothing remembered from the last search.
+        key(items) {
+            val first = remember { FocusRequester() }
+            LazyRow(Modifier.focusRestorer { first }, horizontalArrangement = Arrangement.spacedBy(16.dp), contentPadding = RowPadding) {
+                itemsIndexed(items, key = { _, it -> "${it.kind}/${it.id}" }) { i, item ->
                 PosterCard(
+                    modifier = if (i == 0) Modifier.focusRequester(first) else Modifier,
                     title = item.title,
                     caption = listOfNotNull(item.year.takeIf { it > 0 }?.toString(), if (item.kind == "tv") "Series" else "Movie").joinToString(" · "),
                     posterUrl = item.posterUrl,
@@ -233,6 +241,7 @@ private fun DiscoverRow(title: String, items: List<DiscoverItem>, open: (Discove
                         }
                     },
                 )
+                }
             }
         }
     }
@@ -357,6 +366,8 @@ private fun SignalBars(seeders: Int) {
 
 // ---- buffering ----
 
+private const val NO_PEERS_HINT_S = 40
+
 data class BufferingState(val starting: Boolean = true, val error: String? = null)
 
 class BufferingViewModel(private val result: TorrentResult, private val core: GoCoreBridge) : ViewModel() {
@@ -391,7 +402,8 @@ class BufferingViewModel(private val result: TorrentResult, private val core: Go
     }
 
     override fun onCleared() {
-        // Leaving the screen always stops the stream and deletes its pieces (CLAUDE.md).
+        // Leaving the screen stops the stream. The core keeps it a few minutes in case the
+        // same torrent is picked again, then deletes its pieces.
         if (!handedOff) kotlinx.coroutines.runBlocking { runCatching { core.stopStream() } }
     }
 }
@@ -456,6 +468,15 @@ fun BufferingScreen(title: String, result: TorrentResult, tmdbId: Long = 0, kind
                 Chip("${bytes(stats.speedBps)}/s".takeIf { stats.speedBps > 0 } ?: "– /s")
                 Chip("${stats.peers} peers")
                 Chip(listOf(result.quality, bytes(result.size)).filter { it.isNotEmpty() }.joinToString(" · "))
+            }
+            // Nobody has answered for a while: most often a dead torrent (the site's seeder count
+            // is old), not a slow one.
+            if (state.error == null && stats.state == "metadata" && stats.peers == 0 && stats.elapsedSeconds >= NO_PEERS_HINT_S) {
+                Text(
+                    "Nobody is sharing this one right now. Try another source, or keep waiting.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = LookeeColors.Muted,
+                )
             }
             state.error?.let { Alert("Couldn't start: $it", modifier = Modifier.width(520.dp)) }
             LookeeButton("Cancel", onClick = { vm.stop(); nav.pop() }, modifier = Modifier.focusRequester(cancel), style = ButtonStyle.Primary)

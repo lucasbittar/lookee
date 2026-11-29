@@ -188,6 +188,8 @@ class GoCoreBridge(
 
     /** Starts a stream and returns once its file is known; follow [streamStats] for buffering. */
     suspend fun startStream(source: String, fileIndex: Int = -1): StreamStats {
+        // Never show the previous stream's stats (its "ready" would hand its URL to the player).
+        _streamStats.value = StreamStats(state = "metadata")
         val stats = get<StreamStats> {
             Lookeecore.startStream(source, fileIndex.toLong(), object : StreamCallback {
                 override fun onStats(json: String) {

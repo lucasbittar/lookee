@@ -111,3 +111,56 @@ func TestSearchPageNeedsPlaceholder(t *testing.T) {
 		t.Fatal("want an error without {query}")
 	}
 }
+
+// Sites that spell searches as slugs answer 404 to spaces; the search tries "big-buck".
+func TestSearchPageSlugAfterNotFound(t *testing.T) {
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		if r.URL.Path != "/s/big-buck" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Write([]byte(resultsPage))
+	}))
+	defer srv.Close()
+	got, err := SearchPage{Label: "page1", Template: srv.URL + "/s/{query}"}.Search(context.Background(), Query{Title: "big  buck"})
+	if err != nil || len(got) != 2 {
+		t.Fatalf("got %d results, err %v (paths %q)", len(got), err, paths)
+	}
+	if len(paths) != 2 || paths[0] != "/s/big  buck" {
+		t.Fatalf("paths = %q", paths)
+	}
+	// One word that isn't found is just not found: no second request.
+	paths = nil
+	if _, err := (SearchPage{Template: srv.URL + "/s/{query}"}).Search(context.Background(), Query{Title: "nothing"}); err == nil || len(paths) != 1 {
+		t.Fatalf("one word: err %v, paths %q", err, paths)
+	}
+}
+
+// A request that drops on the network is tried once more; an HTTP error is not.
+func TestGetRetriesNetworkErrorsOnce(t *testing.T) {
+	old := retryPause
+	retryPause = 0
+	defer func() { retryPause = old }()
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			conn, _, _ := w.(http.Hijacker).Hijack()
+			conn.Close() // the connection drops mid-request
+			return
+		}
+		w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+	body, err := getBodyAs(context.Background(), srv.URL, "test")
+	if err != nil || string(body) != "ok" || calls != 2 {
+		t.Fatalf("body %q, err %v, calls %d", body, err, calls)
+	}
+	calls = 10 // from now on: 500s
+	srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls++; http.Error(w, "no", 500) })
+	if _, err := getBodyAs(context.Background(), srv.URL, "test"); err == nil || calls != 11 {
+		t.Fatalf("HTTP error: err %v, calls %d", err, calls-10)
+	}
+}

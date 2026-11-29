@@ -522,7 +522,13 @@ fun PlayerScreen(item: PlayItem) {
             )
         }
 
-        if ((engine == null || ui.buffering) && error == null && !ui.inMenu) Spinner(Modifier.align(Alignment.Center))
+        if ((engine == null || ui.buffering) && error == null && !ui.inMenu) {
+            Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Spinner(Modifier)
+                // A stalled stream is waiting on the torrent: say what it's getting.
+                if (item.stream) StreamWait(app.core.streamStats.collectAsState().value)
+            }
+        }
 
         // ---- OSD ----
         if (error == null && engine != null) Box(Modifier.fillMaxSize().alpha(alpha)) {
@@ -845,6 +851,19 @@ private fun GlyphIcon(glyph: Glyph, color: Color) {
             }
         }
     }
+}
+
+/** Under the spinner while a torrent stream catches up: "Waiting for the torrent · 1 peer · 40 KB/s". */
+@Composable
+private fun StreamWait(stats: com.lookee.tv.data.StreamStats) {
+    val peers = if (stats.peers == 1) "1 peer" else "${stats.peers} peers"
+    val speed = if (stats.speedBps > 0) "${com.lookee.tv.ui.components.bytes(stats.speedBps)}/s" else "nothing coming in"
+    Text(
+        "Waiting for the torrent · $peers · $speed",
+        style = MaterialTheme.typography.bodySmall,
+        color = LookeeColors.Text.copy(alpha = 0.85f),
+        modifier = Modifier.clip(RoundedCornerShape(50)).background(Ink.copy(alpha = 0.7f)).padding(horizontal = 14.dp, vertical = 6.dp),
+    )
 }
 
 @Composable

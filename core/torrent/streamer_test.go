@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -92,60 +93,18 @@ func TestStreamEndToEnd(t *testing.T) {
 	if testing.Short() {
 		t.Skip("end-to-end torrent test")
 	}
-	seedDir := t.TempDir()
 	content := make([]byte, 3<<20+12345) // not a multiple of the piece size
 	rand.Read(content)
-	mustWrite(t, filepath.Join(seedDir, "Big.Buck.Bunny.2008.mkv"), content)
-	mustWrite(t, filepath.Join(seedDir, "readme.txt"), []byte("hello"))
-
-	info := metainfo.Info{PieceLength: 256 << 10}
-	if err := info.BuildFromFilePath(seedDir); err != nil {
-		t.Fatal(err)
-	}
-	var mi metainfo.MetaInfo
-	var err error
-	if mi.InfoBytes, err = bencode.Marshal(info); err != nil {
-		t.Fatal(err)
-	}
-	torrentFile := filepath.Join(t.TempDir(), "test.torrent")
-	f, _ := os.Create(torrentFile)
-	if err := mi.Write(f); err != nil {
-		t.Fatal(err)
-	}
-	f.Close()
-
-	// Seeder: files already complete under seedDir's parent.
-	sc := atorrent.NewDefaultClientConfig()
-	sc.Seed = true
-	sc.NoDHT = true
-	sc.DisableTrackers = true
-	sc.ListenPort = 0
-	sc.NoDefaultPortForwarding = true
-	sc.DataDir = filepath.Dir(seedDir)
-	sc.DefaultStorage = storage.NewFileOpts(storage.NewFileClientOpts{ClientBaseDir: filepath.Dir(seedDir), PieceCompletion: storage.NewMapPieceCompletion(), DisableMmap: true})
-	sc.Slogger = slog.New(slog.NewTextHandler(io.Discard, nil))
-	seeder, err := atorrent.NewClient(sc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer seeder.Close()
-	st, err := seeder.AddTorrent(&mi)
-	if err != nil {
-		t.Fatal(err)
-	}
-	<-st.GotInfo()
-	if err := st.VerifyDataContext(context.Background()); err != nil {
-		t.Fatal(err)
-	}
+	torrentFile, seeder := seedTorrent(t, content)
 
 	cacheRoot := t.TempDir()
-	var lastStats Stats
+	var calls atomic.Int32
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	sess, err := Start(ctx, Config{
 		CacheRoot: cacheRoot,
 		addPeers:  []string{fmt.Sprintf("127.0.0.1:%d", seeder.LocalPort())},
-	}, torrentFile, -1, func(s Stats) { lastStats = s })
+	}, torrentFile, -1, func(Stats) { calls.Add(1) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,12 +159,121 @@ func TestStreamEndToEnd(t *testing.T) {
 		t.Fatal("server still answering after Stop")
 	}
 	<-sess.Done()
-	_ = lastStats
+	if calls.Load() == 0 {
+		t.Fatal("stats callback never called")
+	}
 }
 
 func mustWrite(t *testing.T, path string, b []byte) {
 	t.Helper()
 	if err := os.WriteFile(path, b, 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// seedTorrent makes a torrent of one video (content) plus a text file, and a local client
+// seeding it, with no DHT or trackers.
+func seedTorrent(t *testing.T, content []byte) (string, *atorrent.Client) {
+	t.Helper()
+	seedDir := t.TempDir()
+	mustWrite(t, filepath.Join(seedDir, "Big.Buck.Bunny.2008.mkv"), content)
+	mustWrite(t, filepath.Join(seedDir, "readme.txt"), []byte("hello"))
+
+	info := metainfo.Info{PieceLength: 256 << 10}
+	if err := info.BuildFromFilePath(seedDir); err != nil {
+		t.Fatal(err)
+	}
+	var mi metainfo.MetaInfo
+	var err error
+	if mi.InfoBytes, err = bencode.Marshal(info); err != nil {
+		t.Fatal(err)
+	}
+	torrentFile := filepath.Join(t.TempDir(), "test.torrent")
+	f, _ := os.Create(torrentFile)
+	if err := mi.Write(f); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	// Seeder: files already complete under seedDir's parent.
+	sc := atorrent.NewDefaultClientConfig()
+	sc.Seed = true
+	sc.NoDHT = true
+	sc.DisableTrackers = true
+	sc.ListenPort = 0
+	sc.NoDefaultPortForwarding = true
+	sc.DataDir = filepath.Dir(seedDir)
+	sc.DefaultStorage = storage.NewFileOpts(storage.NewFileClientOpts{ClientBaseDir: filepath.Dir(seedDir), PieceCompletion: storage.NewMapPieceCompletion(), DisableMmap: true})
+	sc.Slogger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	seeder, err := atorrent.NewClient(sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { seeder.Close() })
+	st, err := seeder.AddTorrent(&mi)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-st.GotInfo()
+	if err := st.VerifyDataContext(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return torrentFile, seeder
+}
+
+// A peer that drops is dialed again: small swarms often have one seeder.
+func TestDroppedPeerIsDialedAgain(t *testing.T) {
+	if testing.Short() {
+		t.Skip("end-to-end torrent test")
+	}
+	old := redialEvery
+	redialEvery = 500 * time.Millisecond
+	defer func() { redialEvery = old }()
+
+	content := make([]byte, 24<<20)
+	rand.Read(content)
+	torrentFile, seeder := seedTorrent(t, content)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	sess, err := Start(ctx, Config{CacheRoot: t.TempDir(), BufferBytes: 1 << 20, Readahead: 1 << 20, addPeers: []string{fmt.Sprintf("127.0.0.1:%d", seeder.LocalPort())}}, torrentFile, -1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Stop()
+
+	waitPeers := func(want int) bool {
+		deadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(deadline) {
+			if len(sess.tor.PeerConns()) == want {
+				return true
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		return false
+	}
+	if !waitPeers(1) {
+		t.Fatal("never connected to the seeder")
+	}
+	time.Sleep(1500 * time.Millisecond) // the report loop has remembered it
+	for _, pc := range sess.tor.PeerConns() {
+		pc.Close()
+	}
+	if !waitPeers(0) {
+		t.Fatal("connection didn't drop")
+	}
+	// The player asks for more: the end of the file, not downloaded yet.
+	go func() {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, sess.URL(), nil)
+		req.Header.Set("Range", "bytes=20000000-")
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+	}()
+	if !waitPeers(1) {
+		t.Fatal("the dropped seeder was never dialed again")
+	}
+	if sess.Seen() != 1 {
+		t.Fatalf("Seen = %d", sess.Seen())
 	}
 }

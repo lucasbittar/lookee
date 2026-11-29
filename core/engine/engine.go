@@ -40,11 +40,12 @@ const (
 	KeySearchPages         = "search_pages"   // torrent sites' search addresses with {query}, one per line
 )
 
-// secretKeys are never returned to a UI; only whether they are set. Indexer URL lists
-// are secret because Torznab URLs carry API keys and add-on URLs often carry tokens.
+// secretKeys are never returned to a UI; only whether they are set. Torznab URLs stay
+// secret (they carry API keys). Search pages and Stremio add-ons are shown so they can be
+// edited: the user chose that, knowing add-on URLs can carry their own tokens.
 var secretKeys = map[string]bool{
 	KeyTMDBAPIKey: true, KeyOpenSubtitlesAPIKey: true, KeyOpenSubtitlesPass: true,
-	KeyTorznabURLs: true, KeyStremioAddons: true, KeySearchPages: true,
+	KeyTorznabURLs: true,
 }
 
 var knownKeys = map[string]bool{
@@ -81,8 +82,10 @@ type Engine struct {
 	log      *slog.Logger
 	logFile  *logs.Rotating
 
-	streamMu sync.Mutex
-	stream   *torrent.Session
+	streamMu  sync.Mutex
+	stream    *torrent.Session
+	parked    *torrent.Session // the last stream, kept a while after stopping (see StopStream)
+	parkTimer *time.Timer
 
 	remoteMu sync.Mutex
 	remote   *remote.Server
@@ -144,6 +147,7 @@ func cacheDirOrTemp(dir string) string {
 // Close stops any stream or setup page and releases the database.
 func (e *Engine) Close() error {
 	e.StopStream()
+	e.dropParked()
 	e.StopDisc()
 	e.StopRemoteSetup()
 	err := e.store.Close()

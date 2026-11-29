@@ -286,6 +286,21 @@ Implementation notes (2026-11-24):
 
 ---
 
+## After 1.0
+
+- **Streams on a weak link** (2026-11-29). The box's WiFi drops, and search-page torrents often have one or two seeders. The box log showed the first result of a search never getting its metadata (0 peers in 90 s, also from the Mac: a dead torrent the site still listed with 2 seeders), and a one-seeder torrent tried four times, each from zero, gaining 2–16 MB per try. Changes:
+  - The streamer remembers every peer that connected and dials dropped ones again every 10 s (the torrent library forgets a dropped peer until the next tracker announce). A test drops the seeder's connection and checks it's dialed again; it fails without the change.
+  - A stopped stream is kept 10 minutes and picked up again by the same torrent (Decision 2).
+  - ExoPlayer waits on a stalled stream for about ten minutes (30 s reads, 18 retries) instead of giving up after 3 × 8 s with "The stream stopped responding". While it waits, the player says "Waiting for the torrent · 1 peer · 40 KB/s".
+  - Buffering says "Nobody is sharing this one right now" after 40 s with no peers, and a metadata timeout with no peers says so.
+  - Search pages retry a multi-word search as a slug (`bryan-adams`) after a 404, and every source request is tried once more after a network error.
+  - The log records peers at each stream's end, so the phone page tells a dead torrent from a slow one.
+- **Discover search, round two** (2026-11-29):
+  - Stremio add-ons answer typed searches: through the TMDB matches' IMDb ids and through the add-on's own search catalogs (`core/torrent/stremio.go`). Results carry the add-on's name from its manifest. `stremio://` install links are accepted. Checked on the box: "the last waltz" lists an add-on's 1080p result first, labelled with the add-on's name.
+  - Search pages and Stremio add-ons are no longer secret: the phone page shows them for editing. Torznab URLs (API keys) stay hidden.
+  - Pressing ▼ from the search box lands on the first result. It used to land on the card under the box (right side), and the row scrolled to it. New results get a fresh row.
+  - Fixed a crash: a stream stopped right after it started could make the prefetch read a cleared file (nil pointer). Found by the new stream test.
+
 ## Testing with the real library
 
 The library drive is adopted storage (see Target device), so no computer can read it directly. To test the scanner and matcher against the real names:
@@ -299,7 +314,7 @@ The library drive is adopted storage (see Target device), so no computer can rea
 These are places where the plan departs from, or tightens, `CLAUDE.md`. Each lists the default the plan assumes.
 
 1. **Storage access uses real paths, not the Storage Access Framework.** On the MIBOX3 the library is on adopted storage under `/storage/emulated/0/`, which `READ_EXTERNAL_STORAGE` covers on Android 9; drives used as removable storage on other devices appear at `/storage/<UUID>` and work the same way. Go can only read POSIX paths, and many Android TV builds ship without the system folder picker that `ACTION_OPEN_DOCUMENT_TREE` needs. Default: request `READ_EXTERNAL_STORAGE` on Android 10 and below (this is the path the MIBOX3 on Android 9 uses) and `MANAGE_EXTERNAL_STORAGE` on 11 and above (acceptable for a sideloaded app; can be granted with `adb shell appops set com.lookee.tv MANAGE_EXTERNAL_STORAGE allow` if the TV has no settings screen for it), and build our own folder picker on top of `BrowseFolder`. The `DocumentFile` callback bridge in §4A is dropped unless a device proves it necessary.
-2. **Torrent cache goes in the app's external files directory** (`getExternalFilesDir()` → `/storage/emulated/0/Android/data/com.lookee.tv/files`). On this box that directory is on the 1 TB adopted drive, so the 8 GB internal flash is not at risk; the cache is still deleted when playback stops.
+2. **Torrent cache goes in the app's external files directory** (`getExternalFilesDir()` → `/storage/emulated/0/Android/data/com.lookee.tv/files`). On this box that directory is on the 1 TB adopted drive, so the 8 GB internal flash is not at risk. **A stopped stream is kept for 10 minutes** (updated 2026-11-29), still connected, and starting the same torrent again picks it up with its pieces and peers. Its pieces are deleted when that runs out, when another stream starts, on Clear stream cache and at the next launch. On the box's weak WiFi, a stalled stream was left and retried four times in a row, each time from zero, against a one-seeder swarm. This loosens CLAUDE.md's "delete when playback stops" to "delete within 10 minutes", and holds at most one torrent's pieces.
 3. **Go package naming.** A local package called `torrent` collides with `github.com/anacrolix/torrent`, and §4D already refers to `core/streaming`. Default: keep the `core/torrent/` directory from §5 and import the library as `atorrent`.
 4. **Subtitle sync is done by rewriting the file in Go.** ExoPlayer has no public subtitle-offset setting; shifting timestamps in Go and reloading the track is simple and keeps Kotlin presentation-only.
 5. **Compose for TV lazy lists.** `tv-foundation`'s `TvLazyRow`/`TvLazyColumn` are deprecated in favour of the standard Compose lazy lists; the plan uses `tv-material` plus standard `LazyRow`/`LazyColumn`. Versions will be confirmed against current docs in Phase 3.

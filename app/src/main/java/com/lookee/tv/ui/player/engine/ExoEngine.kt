@@ -14,11 +14,15 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioCapabilities
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
@@ -66,6 +70,21 @@ class ExoEngine(context: Context, private val log: (String, Boolean) -> Unit) : 
                         .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                         .build()
             }.setEnableDecoderFallback(true),
+        )
+        // Patient with torrent streams: the loopback server holds a read until the pieces
+        // arrive, which on a weak link or a one-seeder swarm can take a while. ExoPlayer's
+        // defaults (8 s reads, 3 retries) gave up with "the stream stopped responding".
+        .setMediaSourceFactory(
+            DefaultMediaSourceFactory(context)
+                .setDataSourceFactory(
+                    DefaultDataSource.Factory(
+                        context,
+                        DefaultHttpDataSource.Factory()
+                            .setConnectTimeoutMs(8_000)
+                            .setReadTimeoutMs(STREAM_READ_TIMEOUT_MS),
+                    ),
+                )
+                .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(STREAM_RETRIES)),
         )
         .setSeekBackIncrementMs(10_000)
         .setSeekForwardIncrementMs(10_000)
@@ -223,3 +242,7 @@ class ExoEngine(context: Context, private val log: (String, Boolean) -> Unit) : 
         )
     }
 }
+
+/** About ten minutes of waiting on a stalled stream (each try: up to 30 s, then a pause of up to 5 s). */
+private const val STREAM_READ_TIMEOUT_MS = 30_000
+private const val STREAM_RETRIES = 18

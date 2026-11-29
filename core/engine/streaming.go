@@ -8,8 +8,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/lucasbittar/lookee/core/db"
+	"github.com/lucasbittar/lookee/core/metadata"
+	"github.com/lucasbittar/lookee/core/scanner"
 	"github.com/lucasbittar/lookee/core/torrent"
 )
 
@@ -126,7 +129,56 @@ func (e *Engine) SearchTorrentsText(ctx context.Context, kind, text string) (Tor
 	if kind == "" {
 		kind = db.KindMovie
 	}
-	return e.runSearch(ctx, ps, torrent.Query{Kind: kind, Title: text})
+	q := torrent.Query{Kind: kind, Title: text}
+	if len(lines(all[KeyStremioAddons])) > 0 {
+		q.Candidates = e.textCandidates(ctx, text)
+	}
+	return e.runSearch(ctx, ps, q)
+}
+
+// maxCandidates is how many TMDB matches for typed words are offered to Stremio add-ons.
+const maxCandidates = 2
+
+// textCandidates names the titles typed words seem to mean, with their IMDb ids, so Stremio
+// add-ons (which look streams up by IMDb id) can answer a typed search. Words with an
+// episode marker ("friends s05e08") mean that episode of a show; otherwise the best movie
+// matches. Best effort: without a TMDB key or on any error, there are none.
+func (e *Engine) textCandidates(ctx context.Context, text string) []torrent.Candidate {
+	client, err := e.tmdb(ctx)
+	if err != nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	p := scanner.Parse(text)
+	kind := db.KindMovie
+	words := text
+	if p.IsEpisode() && p.Title != "" {
+		kind, words = db.KindTV, p.Title
+	}
+	found, err := client.Search(ctx, kind, words, 0)
+	if err != nil {
+		if !errors.Is(err, metadata.ErrNoAPIKey) {
+			e.log.Warn("torrent search candidates", "query", text, "err", err)
+		}
+		return nil
+	}
+	var out []torrent.Candidate
+	for _, r := range found {
+		if len(out) == maxCandidates || (kind == db.KindTV && len(out) == 1) {
+			break
+		}
+		imdb, err := client.IMDbID(ctx, kind, r.ID)
+		if err != nil || imdb == "" {
+			continue
+		}
+		c := torrent.Candidate{Kind: kind, IMDbID: imdb}
+		if kind == db.KindTV {
+			c.Season, c.Episode = p.Season, p.Episode
+		}
+		out = append(out, c)
+	}
+	return out
 }
 
 func (e *Engine) runSearch(ctx context.Context, ps []torrent.Provider, q torrent.Query) (TorrentSearch, error) {
@@ -145,7 +197,8 @@ func (e *Engine) runSearch(ctx context.Context, ps []torrent.Provider, q torrent
 
 // StartStream starts streaming a magnet link or .torrent file, replacing any current
 // stream. fileIndex < 0 picks the largest video. onStats receives JSON-friendly stats
-// about once a second until the stream stops.
+// about once a second until the stream stops. Starting the stream that was just stopped
+// picks it up again, with its pieces and peers.
 func (e *Engine) StartStream(ctx context.Context, source string, fileIndex int, onStats func(torrent.Stats)) (torrent.Stats, error) {
 	e.StopStream()
 	// A search-page result: its magnet (or .torrent) is on its own page, read now.
@@ -157,6 +210,16 @@ func (e *Engine) StartStream(ctx context.Context, source string, fileIndex int, 
 		}
 		source = resolved
 	}
+	if sess := e.unpark(torrent.SourceKey(source), fileIndex); sess != nil {
+		sess.SetOnStats(onStats)
+		e.streamMu.Lock()
+		e.stream = sess
+		e.streamMu.Unlock()
+		st := sess.Stats()
+		e.log.Info("stream resumed", "file", st.FileName, "downloaded", st.Downloaded, "peers", st.Peers)
+		return st, nil
+	}
+	e.dropParked()
 	e.log.Info("stream start", "source", sourceLabel(source), "fileIndex", fileIndex)
 	sess, err := torrent.Start(ctx, torrent.Config{CacheRoot: e.opts.StreamCacheDir, Logger: e.log}, source, fileIndex, onStats)
 	if err != nil {
@@ -167,7 +230,7 @@ func (e *Engine) StartStream(ctx context.Context, source string, fileIndex int, 
 	e.stream = sess
 	e.streamMu.Unlock()
 	st := sess.Stats()
-	e.log.Info("stream serving", "file", st.FileName, "size", st.Size, "url", st.URL)
+	e.log.Info("stream serving", "file", st.FileName, "size", st.Size, "url", st.URL, "peers", st.Peers)
 	return st, nil
 }
 
@@ -181,22 +244,83 @@ func (e *Engine) StreamStats() torrent.Stats {
 	return e.stream.Stats()
 }
 
-// StopStream stops the current stream and deletes its downloaded pieces.
+// parkFor is how long a stopped stream is kept. Leaving a stream that stalls and trying it
+// again is common on a weak link; starting over would throw away its pieces and its peers
+// (small swarms often have a single seeder). The pieces live in the stream cache, on the
+// library drive when there is one, and are deleted when this runs out, when another stream
+// starts, on Clear stream cache and at the next launch.
+const parkFor = 10 * time.Minute
+
+// StopStream stops the current stream. It is kept, still connected, for parkFor in case the
+// same torrent is started again; then it stops and its downloaded pieces are deleted.
 func (e *Engine) StopStream() {
 	e.streamMu.Lock()
 	s := e.stream
 	e.stream = nil
 	e.streamMu.Unlock()
-	if s != nil {
-		st := s.Stats()
-		s.Stop()
-		e.log.Info("stream stopped", "file", st.FileName, "downloaded", st.Downloaded)
+	if s == nil {
+		return
+	}
+	st := s.Stats()
+	e.log.Info("stream stopped", "file", st.FileName, "downloaded", st.Downloaded, "peers", st.Peers, "mostPeers", s.Seen(), "elapsed", st.ElapsedSeconds)
+	s.SetOnStats(nil)
+	e.dropParked()
+	e.streamMu.Lock()
+	e.parked = s
+	e.parkTimer = time.AfterFunc(parkFor, func() {
+		e.streamMu.Lock()
+		mine := e.parked == s
+		if mine {
+			e.parked, e.parkTimer = nil, nil
+		}
+		e.streamMu.Unlock()
+		if mine {
+			s.Stop()
+			e.log.Info("stream released", "file", st.FileName)
+		}
+	})
+	e.streamMu.Unlock()
+}
+
+// unpark returns the kept stream when it is the torrent (and file) asked for.
+func (e *Engine) unpark(key string, fileIndex int) *torrent.Session {
+	e.streamMu.Lock()
+	defer e.streamMu.Unlock()
+	p := e.parked
+	if p == nil || key == "" || p.InfoHash() != key {
+		return nil
+	}
+	if fileIndex >= 0 && p.Stats().FileIndex != fileIndex {
+		return nil
+	}
+	select {
+	case <-p.Done():
+		return nil
+	default:
+	}
+	e.parkTimer.Stop()
+	e.parked, e.parkTimer = nil, nil
+	return p
+}
+
+// dropParked stops the kept stream, if any, and deletes its pieces.
+func (e *Engine) dropParked() {
+	e.streamMu.Lock()
+	p := e.parked
+	if e.parkTimer != nil {
+		e.parkTimer.Stop()
+	}
+	e.parked, e.parkTimer = nil, nil
+	e.streamMu.Unlock()
+	if p != nil {
+		p.Stop()
 	}
 }
 
 // ClearStreamCache stops streaming and removes every cached piece.
 func (e *Engine) ClearStreamCache() error {
 	e.StopStream()
+	e.dropParked()
 	if err := torrent.SweepCache(e.opts.StreamCacheDir); err != nil {
 		return err
 	}
