@@ -1,6 +1,11 @@
 version: "2"
 
 linters:
+  # Size limits, so long functions get split instead of growing (defaults: 60 lines,
+  # 40 statements, cognitive complexity 30).
+  enable:
+    - funlen
+    - gocognit
   settings:
     errcheck:
       # Calls whose error carries nothing actionable: rollback after a failure,
@@ -21,4 +26,21 @@ linters:
     rules:
       # Test fixtures ignore errors from helpers and fake servers on purpose.
       - path: _test\.go
-        linters: [errcheck]
+        linters: [errcheck, funlen, gocognit]
+      # The CLI harness is a test tool: long command handlers are fine there.
+      - path: ^cmd/
+        linters: [funlen, gocognit]
+      # Over the limits before they were enforced (November 2026). Remove an entry when its
+      # function is split; never add one.
+      - path: ^engine/seed\.go$
+        text: "'SeedSettings'"
+        linters: [funlen]
+      - path: ^engine/views\.go$
+        text: "'showProgress'"
+        linters: [funlen]
+      - path: ^subtitles/opensubtitles\.go$
+        text: "'Search'"
+        linters: [funlen]
+      - path: ^scanner/search\.go$
+        text: "func `Search`|'Search'"
+        linters: [funlen, gocognit]

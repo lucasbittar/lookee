@@ -41,9 +41,9 @@ all: test lint bind app-check
 app-check: $(AAR)
 	./gradlew lintDebug testDebugUnitTest assembleDebug
 
-## test: run Go unit tests
+## test: run Go unit tests under the race detector
 test:
-	cd core && go test -tags $(GO_TAGS) ./...
+	cd core && go test -race -tags $(GO_TAGS) ./...
 
 ## lint: vet and golangci-lint the Go core
 lint:

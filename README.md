@@ -136,7 +136,7 @@ make all
 The pieces, one at a time:
 
 ```bash
-make test      # Go unit tests
+make test      # Go unit tests (race detector on)
 make lint      # go vet + golangci-lint
 make bind      # Go core → app/libs/lookeecore.aar (with x86 for the emulator)
 make apk       # debug APK
