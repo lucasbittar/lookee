@@ -71,9 +71,9 @@ type Server struct {
 	url   string
 	done  chan struct{}
 	once  sync.Once
-	timer *time.Timer
 
-	mu       sync.Mutex
+	mu       sync.Mutex // guards timer, attempts and session
+	timer    *time.Timer
 	attempts int
 	session  string
 }
@@ -117,7 +117,10 @@ func Start(store Store, opts Options) (*Server, error) {
 	mux.HandleFunc("GET /logs", s.handleLogs)
 	s.srv = &http.Server{Handler: secureHeaders(mux), ReadHeaderTimeout: 10 * time.Second}
 	go func() { _ = s.srv.Serve(ln) }()
+	// The timer can fire (and Close read it) before AfterFunc's result is stored: hence the lock.
+	s.mu.Lock()
 	s.timer = time.AfterFunc(opts.Timeout, s.Close)
+	s.mu.Unlock()
 	return s, nil
 }
 
@@ -134,7 +137,9 @@ func (s *Server) Done() <-chan struct{} { return s.done }
 func (s *Server) Close() {
 	s.once.Do(func() {
 		close(s.done)
+		s.mu.Lock() // waits for Start to store the timer, when it fires that early
 		s.timer.Stop()
+		s.mu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		if err := s.srv.Shutdown(ctx); err != nil {
