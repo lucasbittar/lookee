@@ -178,17 +178,40 @@ func dvdFolder(dir string) (*Title, error) {
 // ---- Blu-ray ----
 
 func bluray(path string) (*Title, error) {
-	playlistDir, streamDir := path, path // flattened copies keep everything in one folder
-	if isDir(filepath.Join(path, "PLAYLIST")) || isDir(filepath.Join(path, "STREAM")) {
-		playlistDir, streamDir = filepath.Join(path, "PLAYLIST"), filepath.Join(path, "STREAM")
-	} else if isDir(filepath.Join(path, "BDMV")) {
-		playlistDir, streamDir = filepath.Join(path, "BDMV", "PLAYLIST"), filepath.Join(path, "BDMV", "STREAM")
-	}
+	playlistDir, streamDir := blurayDirs(path)
 	streams, err := listDir(streamDir)
 	if err != nil {
 		return nil, err
 	}
-	clips := map[string]Part{} // "00007" -> its .m2ts
+	clips, largest := m2tsClips(streams)
+	if largest == nil {
+		return nil, fmt.Errorf("%w: no .m2ts in %s", ErrUnsupported, streamDir)
+	}
+	t := &Title{Kind: scanner.KindBluray, Name: "title.ts", M2TS: isM2TS(largest.Path)}
+	if best, secs := mainPlaylist(playlistDir, clips); best != nil {
+		t.Parts, t.Seconds = best, secs
+		return t, nil
+	}
+	t.Parts = []Part{*largest}
+	return t, nil
+}
+
+// blurayDirs finds the playlist and stream folders: under BDMV, directly in path, or (for
+// flattened copies, which keep everything in one folder) path itself.
+func blurayDirs(path string) (playlistDir, streamDir string) {
+	if isDir(filepath.Join(path, "PLAYLIST")) || isDir(filepath.Join(path, "STREAM")) {
+		return filepath.Join(path, "PLAYLIST"), filepath.Join(path, "STREAM")
+	}
+	if isDir(filepath.Join(path, "BDMV")) {
+		return filepath.Join(path, "BDMV", "PLAYLIST"), filepath.Join(path, "BDMV", "STREAM")
+	}
+	return path, path
+}
+
+// m2tsClips maps clip numbers ("00007") to their .m2ts, and returns the largest one (nil
+// when there are none).
+func m2tsClips(streams []file) (map[string]Part, *Part) {
+	clips := map[string]Part{}
 	var largest *Part
 	for _, f := range streams {
 		if !strings.EqualFold(filepath.Ext(f.name), ".m2ts") {
@@ -200,46 +223,44 @@ func bluray(path string) (*Title, error) {
 			largest = &p
 		}
 	}
-	if largest == nil {
-		return nil, fmt.Errorf("%w: no .m2ts in %s", ErrUnsupported, streamDir)
+	return clips, largest
+}
+
+// mainPlaylist is the main movie: the longest plausible playlist whose clips are all here.
+// Nil when the playlists can't be read or none qualifies.
+func mainPlaylist(playlistDir string, clips map[string]Part) ([]Part, float64) {
+	lists, err := listDir(playlistDir)
+	if err != nil {
+		return nil, 0
 	}
-	t := &Title{Kind: scanner.KindBluray, Name: "title.ts", M2TS: isM2TS(largest.Path)}
-	// The longest playlist whose clips are all here is the main movie.
-	if lists, err := listDir(playlistDir); err == nil {
-		var bestSecs float64
-		var best []Part
-		for _, f := range lists {
-			if !strings.EqualFold(filepath.Ext(f.name), ".mpls") {
-				continue
-			}
-			data, err := os.ReadFile(f.part.Path)
-			if err != nil {
-				continue
-			}
-			items, secs, err := parseMPLS(data)
-			if err != nil || secs <= bestSecs || !plausible(items, secs) {
-				continue
-			}
-			parts := make([]Part, 0, len(items))
-			for _, it := range items {
-				p, ok := clips[it]
-				if !ok {
-					parts = nil
-					break
-				}
-				parts = append(parts, p)
-			}
-			if len(parts) > 0 {
-				bestSecs, best = secs, parts
-			}
+	var bestSecs float64
+	var best []Part
+	for _, f := range lists {
+		if !strings.EqualFold(filepath.Ext(f.name), ".mpls") {
+			continue
 		}
-		if best != nil {
-			t.Parts, t.Seconds = best, bestSecs
-			return t, nil
+		data, err := os.ReadFile(f.part.Path)
+		if err != nil {
+			continue
+		}
+		items, secs, err := parseMPLS(data)
+		if err != nil || secs <= bestSecs || !plausible(items, secs) {
+			continue
+		}
+		parts := make([]Part, 0, len(items))
+		for _, it := range items {
+			p, ok := clips[it]
+			if !ok {
+				parts = nil
+				break
+			}
+			parts = append(parts, p)
+		}
+		if len(parts) > 0 {
+			bestSecs, best = secs, parts
 		}
 	}
-	t.Parts = []Part{*largest}
-	return t, nil
+	return best, bestSecs
 }
 
 // maxPlaylist: no concert or film runs six hours. Longer playlists are decoys.

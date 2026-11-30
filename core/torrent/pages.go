@@ -107,18 +107,7 @@ func flatten(body []byte) []piece {
 			if tag != "a" {
 				continue
 			}
-			p := piece{}
-			for hasAttr {
-				var k, v []byte
-				k, v, hasAttr = z.TagAttr()
-				switch string(k) {
-				case "href":
-					p.href = string(v)
-				case "title":
-					p.label = string(v)
-				}
-			}
-			out = append(out, p)
+			out = append(out, linkPiece(z, hasAttr))
 			link = &out[len(out)-1]
 		case html.EndTagToken:
 			name, _ := z.TagName()
@@ -146,6 +135,22 @@ func flatten(body []byte) []piece {
 	}
 }
 
+// linkPiece reads an <a> tag's href and title.
+func linkPiece(z *html.Tokenizer, hasAttr bool) piece {
+	p := piece{}
+	for hasAttr {
+		var k, v []byte
+		k, v, hasAttr = z.TagAttr()
+		switch string(k) {
+		case "href":
+			p.href = string(v)
+		case "title":
+			p.label = string(v)
+		}
+	}
+	return p
+}
+
 var (
 	reBTIH    = regexp.MustCompile(`(?i)urn:btih:([a-z0-9]{32,40})`)
 	reURLWord = regexp.MustCompile(`https?://\S+`)
@@ -157,8 +162,18 @@ var (
 
 func parseSearchPage(body []byte, base *url.URL, label string) []Result {
 	pieces := flatten(body)
+	if out := pageMagnets(pieces, label); len(out) > 0 {
+		return out
+	}
+	best := resultLinks(pieces, base)
+	if best == nil {
+		return nil
+	}
+	return linkedResults(pieces, best, label)
+}
 
-	// 1. Magnets on the page.
+// pageMagnets is the first way to read a search page: magnets on the page itself.
+func pageMagnets(pieces []piece, label string) []Result {
 	var out []Result
 	seen := map[string]bool{}
 	for _, p := range pieces {
@@ -176,15 +191,18 @@ func parseSearchPage(body []byte, base *url.URL, label string) []Result {
 		}
 		out = append(out, Result{Provider: label, Title: cleanTitle(title), InfoHash: m[1], Magnet: p.href, FileIndex: -1})
 	}
-	if len(out) > 0 {
-		return out
-	}
+	return out
+}
 
-	// 2. Result pages: the most common same-site link shape whose links carry long titles.
-	type target struct {
-		url, label string
-		at         int // index of its first link in pieces
-	}
+// target is a link to a result page.
+type target struct {
+	url, label string
+	at         int // index of its first link in pieces
+}
+
+// resultLinks is the second way: links to result pages, found as the most common same-site
+// link shape whose links carry long titles. Nil when no shape has at least two.
+func resultLinks(pieces []piece, base *url.URL) []*target {
 	groups := map[string][]*target{}
 	byURL := map[string]*target{}
 	for i, p := range pieces {
@@ -224,6 +242,13 @@ func parseSearchPage(body []byte, base *url.URL, label string) []Result {
 	if bestScore < 2 {
 		return nil
 	}
+	return best
+}
+
+// linkedResults makes a result of each result-page link, reading size and seeders from the
+// text between it and the next one.
+func linkedResults(pieces []piece, best []*target, label string) []Result {
+	var out []Result
 	for i, t := range best {
 		end := len(pieces)
 		if i+1 < len(best) {

@@ -339,6 +339,29 @@ func (p Torznab) Search(ctx context.Context, q Query) ([]Result, error) {
 		return nil, err
 	}
 	v := u.Query()
+	torznabParams(v, q)
+	u.RawQuery = v.Encode()
+	body, err := getBody(ctx, u.String())
+	if err != nil {
+		return nil, err
+	}
+	var feed struct {
+		Items []torznabItem `xml:"channel>item"`
+	}
+	if err := xml.Unmarshal(body, &feed); err != nil {
+		return nil, err
+	}
+	var out []Result
+	for _, it := range feed.Items {
+		if r := it.result(p.Name()); r.Magnet != "" {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+// torznabParams sets the search type and terms: a TV search, an IMDb lookup, or words.
+func torznabParams(v url.Values, q Query) {
 	switch {
 	case q.Kind == "tv":
 		v.Set("t", "tvsearch")
@@ -360,65 +383,55 @@ func (p Torznab) Search(ctx context.Context, q Query) ([]Result, error) {
 		}
 		v.Set("q", term)
 	}
-	u.RawQuery = v.Encode()
-	body, err := getBody(ctx, u.String())
-	if err != nil {
-		return nil, err
-	}
-	var feed struct {
-		Items []struct {
-			Title     string `xml:"title"`
-			Link      string `xml:"link"`
-			Size      int64  `xml:"size"`
-			Enclosure struct {
-				URL string `xml:"url,attr"`
-			} `xml:"enclosure"`
-			Attrs []struct {
-				Name  string `xml:"name,attr"`
-				Value string `xml:"value,attr"`
-			} `xml:"attr"`
-		} `xml:"channel>item"`
-	}
-	if err := xml.Unmarshal(body, &feed); err != nil {
-		return nil, err
-	}
-	var out []Result
-	for _, it := range feed.Items {
-		r := Result{Provider: p.Name(), Title: it.Title, Size: it.Size, FileIndex: -1}
-		for _, a := range it.Attrs {
-			switch a.Name {
-			case "seeders":
-				r.Seeders, _ = strconv.Atoi(a.Value)
-			case "peers":
-				r.Peers, _ = strconv.Atoi(a.Value)
-			case "infohash":
-				r.InfoHash = a.Value
-			case "magneturl":
-				r.Magnet = a.Value
-			case "size":
-				if r.Size == 0 {
-					r.Size, _ = strconv.ParseInt(a.Value, 10, 64)
-				}
+}
+
+type torznabItem struct {
+	Title     string `xml:"title"`
+	Link      string `xml:"link"`
+	Size      int64  `xml:"size"`
+	Enclosure struct {
+		URL string `xml:"url,attr"`
+	} `xml:"enclosure"`
+	Attrs []struct {
+		Name  string `xml:"name,attr"`
+		Value string `xml:"value,attr"`
+	} `xml:"attr"`
+}
+
+// result reads one feed item. Its Magnet is empty when the item has neither a magnet nor an
+// info hash to make one from.
+func (it torznabItem) result(provider string) Result {
+	r := Result{Provider: provider, Title: it.Title, Size: it.Size, FileIndex: -1}
+	for _, a := range it.Attrs {
+		switch a.Name {
+		case "seeders":
+			r.Seeders, _ = strconv.Atoi(a.Value)
+		case "peers":
+			r.Peers, _ = strconv.Atoi(a.Value)
+		case "infohash":
+			r.InfoHash = a.Value
+		case "magneturl":
+			r.Magnet = a.Value
+		case "size":
+			if r.Size == 0 {
+				r.Size, _ = strconv.ParseInt(a.Value, 10, 64)
 			}
 		}
-		for _, l := range []string{r.Magnet, it.Link, it.Enclosure.URL} {
-			if r.Magnet == "" && strings.HasPrefix(l, "magnet:") {
-				r.Magnet = l
-			}
-		}
-		if r.InfoHash == "" {
-			if m := reInfoHash.FindStringSubmatch(r.Magnet); m != nil {
-				r.InfoHash = m[1]
-			}
-		}
-		if r.Magnet == "" && r.InfoHash != "" {
-			r.Magnet = MagnetFromHash(r.InfoHash, r.Title)
-		}
-		if r.Magnet != "" {
-			out = append(out, r)
+	}
+	for _, l := range []string{r.Magnet, it.Link, it.Enclosure.URL} {
+		if r.Magnet == "" && strings.HasPrefix(l, "magnet:") {
+			r.Magnet = l
 		}
 	}
-	return out, nil
+	if r.InfoHash == "" {
+		if m := reInfoHash.FindStringSubmatch(r.Magnet); m != nil {
+			r.InfoHash = m[1]
+		}
+	}
+	if r.Magnet == "" && r.InfoHash != "" {
+		r.Magnet = MagnetFromHash(r.InfoHash, r.Title)
+	}
+	return r
 }
 
 func abs(n int) int {
