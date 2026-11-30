@@ -212,9 +212,9 @@ func (e *Engine) StartStream(ctx context.Context, source string, fileIndex int, 
 	}
 	if sess := e.unpark(torrent.SourceKey(source), fileIndex); sess != nil {
 		sess.SetOnStats(onStats)
-		e.streamMu.Lock()
-		e.stream = sess
-		e.streamMu.Unlock()
+		if err := e.adopt(ctx, sess); err != nil {
+			return torrent.Stats{State: "error", Error: err.Error()}, err
+		}
 		st := sess.Stats()
 		e.log.Info("stream resumed", "file", st.FileName, "downloaded", st.Downloaded, "peers", st.Peers)
 		return st, nil
@@ -226,12 +226,35 @@ func (e *Engine) StartStream(ctx context.Context, source string, fileIndex int, 
 		e.log.Error("stream start failed", "err", err)
 		return torrent.Stats{State: "error", Error: err.Error()}, err
 	}
-	e.streamMu.Lock()
-	e.stream = sess
-	e.streamMu.Unlock()
+	if err := e.adopt(ctx, sess); err != nil {
+		return torrent.Stats{State: "error", Error: err.Error()}, err
+	}
 	st := sess.Stats()
 	e.log.Info("stream serving", "file", st.FileName, "size", st.Size, "url", st.URL, "peers", st.Peers)
 	return st, nil
+}
+
+// adopt makes sess the current stream. When the start was cancelled meanwhile (a stop came
+// while it was starting, after StopStream found nothing to stop), sess is stopped instead.
+// A stream another start made current in the meantime is stopped: one serves at a time.
+// The context is checked under streamMu, so a stop either cancels first and is seen here,
+// or takes the lock after sess is current and stops it.
+func (e *Engine) adopt(ctx context.Context, sess *torrent.Session) error {
+	e.streamMu.Lock()
+	if err := ctx.Err(); err != nil {
+		e.streamMu.Unlock()
+		sess.Stop()
+		e.log.Info("stream start cancelled")
+		return err
+	}
+	prev := e.stream
+	e.stream = sess
+	e.streamMu.Unlock()
+	if prev != nil {
+		prev.Stop()
+		e.log.Info("stream replaced by a start that finished later")
+	}
+	return nil
 }
 
 // StreamStats returns the current stream's stats, or State "stopped".
