@@ -100,18 +100,7 @@ func Start(ctx context.Context, cfg Config, source string, fileIndex int, onStat
 	if cfg.CacheRoot == "" {
 		return nil, errors.New("streamer: CacheRoot is required")
 	}
-	if cfg.ListenAddr == "" {
-		cfg.ListenAddr = "127.0.0.1:0"
-	}
-	if cfg.Readahead <= 0 {
-		cfg.Readahead = DefaultReadahead
-	}
-	if cfg.MaxConns <= 0 {
-		cfg.MaxConns = DefaultMaxConns
-	}
-	if cfg.BufferBytes <= 0 {
-		cfg.BufferBytes = DefaultBufferBytes
-	}
+	cfg = cfg.withDefaults()
 	if err := os.MkdirAll(cfg.CacheRoot, 0o755); err != nil {
 		return nil, err
 	}
@@ -127,6 +116,99 @@ func Start(ctx context.Context, cfg Config, source string, fileIndex int, onStat
 		return nil, err
 	}
 
+	s.client, err = newClient(cfg, dir)
+	if err != nil {
+		return fail(fmt.Errorf("start torrent client: %w", err))
+	}
+	if err := s.addSource(source); err != nil {
+		return fail(err)
+	}
+
+	go s.reportLoop()
+
+	if err := s.waitForInfo(ctx); err != nil {
+		return fail(err)
+	}
+
+	if err := s.serve(fileIndex); err != nil {
+		return fail(err)
+	}
+
+	// A reader at the start pulls the initial buffer even before the player connects.
+	go s.prefetchStart()
+	return s, nil
+}
+
+// addSource adds the magnet link or .torrent file, and the tests' direct peers.
+func (s *Session) addSource(source string) error {
+	var err error
+	if strings.HasPrefix(source, "magnet:") {
+		s.tor, err = s.client.AddMagnet(source)
+	} else {
+		s.tor, err = s.client.AddTorrentFromFile(source)
+	}
+	if err != nil {
+		return fmt.Errorf("add torrent: %w", err)
+	}
+	for _, addr := range s.cfg.addPeers {
+		ap, err := netip.ParseAddrPort(addr)
+		if err != nil {
+			return err
+		}
+		s.tor.AddPeers([]atorrent.PeerInfo{{Addr: ap, Trusted: true}})
+	}
+	return nil
+}
+
+// serve picks the file to play (fileIndex < 0 = the largest video), asks for both its ends
+// first and starts its loopback server.
+func (s *Session) serve(fileIndex int) error {
+	var err error
+	s.file, s.stats.VideoFilesCount, err = pickFile(s.tor.Files(), fileIndex)
+	if err != nil {
+		return err
+	}
+	// Fetch both ends first: players read the container index (MP4 moov, MKV cues) before
+	// they can start, and it is often at the end of the file.
+	begin, end := s.file.BeginPieceIndex(), s.file.EndPieceIndex()
+	s.tor.DownloadPieces(begin, min(begin+edgePieces, end))
+	s.tor.DownloadPieces(max(end-edgePieces, begin), end)
+
+	s.server, err = loopback.Listen(s.cfg.ListenAddr, filepath.Base(s.file.Path()), s.open)
+	if err != nil {
+		return fmt.Errorf("start stream server: %w", err)
+	}
+
+	s.mu.Lock()
+	s.stats.State = "buffering"
+	s.stats.Name = s.tor.Name()
+	s.stats.FileName = filepath.Base(s.file.DisplayPath())
+	s.stats.Size = s.file.Length()
+	s.stats.URL = s.server.URL()
+	s.stats.FileIndex = indexOf(s.tor.Files(), s.file)
+	s.mu.Unlock()
+	return nil
+}
+
+// withDefaults fills in every unset field.
+func (cfg Config) withDefaults() Config {
+	if cfg.ListenAddr == "" {
+		cfg.ListenAddr = "127.0.0.1:0"
+	}
+	if cfg.Readahead <= 0 {
+		cfg.Readahead = DefaultReadahead
+	}
+	if cfg.MaxConns <= 0 {
+		cfg.MaxConns = DefaultMaxConns
+	}
+	if cfg.BufferBytes <= 0 {
+		cfg.BufferBytes = DefaultBufferBytes
+	}
+	return cfg
+}
+
+// newClient makes the torrent client for one session, keeping everything under dir.
+func newClient(cfg Config, dir string) (*atorrent.Client, error) {
 	tc := atorrent.NewDefaultClientConfig()
 	tc.DataDir = dir
 	tc.DefaultStorage = storage.NewFileOpts(storage.NewFileClientOpts{
@@ -147,74 +229,30 @@ func Start(ctx context.Context, cfg Config, source string, fileIndex int, onStat
 	} else {
 		tc.Slogger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
+	return atorrent.NewClient(tc)
+}
 
-	s.client, err = atorrent.NewClient(tc)
-	if err != nil {
-		return fail(fmt.Errorf("start torrent client: %w", err))
-	}
-	if strings.HasPrefix(source, "magnet:") {
-		s.tor, err = s.client.AddMagnet(source)
-	} else {
-		s.tor, err = s.client.AddTorrentFromFile(source)
-	}
-	if err != nil {
-		return fail(fmt.Errorf("add torrent: %w", err))
-	}
-	for _, addr := range cfg.addPeers {
-		ap, err := netip.ParseAddrPort(addr)
-		if err != nil {
-			return fail(err)
-		}
-		s.tor.AddPeers([]atorrent.PeerInfo{{Addr: ap, Trusted: true}})
-	}
-
-	go s.reportLoop()
-
+// waitForInfo waits for the torrent's metadata (instant for a .torrent file), up to
+// metadataTimeout. Its error says whether anyone was sharing the torrent at all.
+func (s *Session) waitForInfo(ctx context.Context) error {
 	mctx, cancel := context.WithTimeout(ctx, metadataTimeout)
 	defer cancel()
 	select {
 	case <-s.tor.GotInfo():
 	case <-mctx.Done():
 		peers := s.Seen()
-		if cfg.Logger != nil {
-			cfg.Logger.Info("stream metadata wait ended", "peers", peers, "waited", time.Since(s.start).Round(time.Second).String(), "cancelled", ctx.Err() != nil)
+		if s.cfg.Logger != nil {
+			s.cfg.Logger.Info("stream metadata wait ended", "peers", peers, "waited", time.Since(s.start).Round(time.Second).String(), "cancelled", ctx.Err() != nil)
 		}
 		if ctx.Err() != nil {
-			return fail(ctx.Err())
+			return ctx.Err()
 		}
 		if peers == 0 {
-			return fail(errors.New("nobody is sharing this torrent right now: no peers found"))
+			return errors.New("nobody is sharing this torrent right now: no peers found")
 		}
-		return fail(errors.New("no peers sent the torrent metadata in time"))
+		return errors.New("no peers sent the torrent metadata in time")
 	}
-
-	s.file, s.stats.VideoFilesCount, err = pickFile(s.tor.Files(), fileIndex)
-	if err != nil {
-		return fail(err)
-	}
-	// Fetch both ends first: players read the container index (MP4 moov, MKV cues) before
-	// they can start, and it is often at the end of the file.
-	begin, end := s.file.BeginPieceIndex(), s.file.EndPieceIndex()
-	s.tor.DownloadPieces(begin, min(begin+edgePieces, end))
-	s.tor.DownloadPieces(max(end-edgePieces, begin), end)
-
-	s.server, err = loopback.Listen(cfg.ListenAddr, filepath.Base(s.file.Path()), s.open)
-	if err != nil {
-		return fail(fmt.Errorf("start stream server: %w", err))
-	}
-
-	s.mu.Lock()
-	s.stats.State = "buffering"
-	s.stats.Name = s.tor.Name()
-	s.stats.FileName = filepath.Base(s.file.DisplayPath())
-	s.stats.Size = s.file.Length()
-	s.stats.URL = s.server.URL()
-	s.stats.FileIndex = indexOf(s.tor.Files(), s.file)
-	s.mu.Unlock()
-
-	// A reader at the start pulls the initial buffer even before the player connects.
-	go s.prefetchStart()
-	return s, nil
+	return nil
 }
 
 func (s *Session) open(ctx context.Context) (io.ReadSeekCloser, error) {
