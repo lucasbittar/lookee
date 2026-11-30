@@ -56,24 +56,43 @@ func Sync(ctx context.Context, store *db.Store, root db.Root, progress func(Prog
 	if err != nil {
 		return res, err
 	}
+	entries, flatBluray, err := walk(ctx, root.Path)
+	if err != nil {
+		return res, fmt.Errorf("walk %s: %w", root.Path, err)
+	}
+	items := collect(root.Path, entries, flatBluray, func(seen int) {
+		res.Seen = seen
+		if progress != nil && seen%50 == 0 {
+			progress(Progress{Root: root.Path, FilesSeen: seen})
+		}
+	})
+	added, updated := diff(items, existing) // existing is left holding the files that are gone
+	if progress != nil {
+		progress(Progress{Root: root.Path, FilesSeen: res.Seen})
+	}
 
-	// Collect playable items: single video files, or whole disc rips aggregated
-	// under one key path (size = sum of parts, mtime = newest part).
-	type item struct {
-		kind        string
-		size, mtime int64
+	if err := apply(ctx, store, root, added, updated, existing); err != nil {
+		return res, err
 	}
-	items := map[string]*item{}
-	type entry struct {
-		path, name  string
-		size, mtime int64
-	}
-	var entries []entry
+	res.Added, res.Updated, res.Removed = len(added), len(updated), len(existing)
+	return res, store.MarkRootScanned(ctx, root.ID, true)
+}
+
+// walkEntry is one file found under a root.
+type walkEntry struct {
+	path, name  string
+	size, mtime int64
+}
+
+// walk lists the files under rootPath, skipping hidden files and folders and skipDirs. It
+// also returns the folders holding flattened Blu-ray files (.mpls/.clpi beside .m2ts).
+// An unreadable subfolder is skipped; an unreadable root is an error.
+func walk(ctx context.Context, rootPath string) ([]walkEntry, map[string]bool, error) {
+	var entries []walkEntry
 	flatBluray := map[string]bool{}
-
-	walkErr := filepath.WalkDir(root.Path, func(path string, d fs.DirEntry, err error) error {
+	err := filepath.WalkDir(rootPath, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			if path == root.Path {
+			if path == rootPath {
 				return err
 			}
 			return nil // unreadable subfolder: skip it, keep going
@@ -83,7 +102,7 @@ func Sync(ctx context.Context, store *db.Store, root db.Root, progress func(Prog
 		}
 		name := d.Name()
 		if d.IsDir() {
-			if path != root.Path && (strings.HasPrefix(name, ".") || skipDirs[strings.ToLower(name)]) {
+			if path != rootPath && (strings.HasPrefix(name, ".") || skipDirs[strings.ToLower(name)]) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -98,15 +117,25 @@ func Sync(ctx context.Context, store *db.Store, root db.Root, progress func(Prog
 		if IsBlurayMarker(name) {
 			flatBluray[filepath.Dir(path)] = true
 		}
-		entries = append(entries, entry{path, name, info.Size(), info.ModTime().Unix()})
+		entries = append(entries, walkEntry{path, name, info.Size(), info.ModTime().Unix()})
 		return nil
 	})
-	if walkErr != nil {
-		return res, fmt.Errorf("walk %s: %w", root.Path, walkErr)
-	}
+	return entries, flatBluray, err
+}
 
+// item is one playable thing: a video file, or a whole disc rip under one key path
+// (size = sum of its parts, mtime = newest part).
+type item struct {
+	kind        string
+	size, mtime int64
+}
+
+// collect groups the files into playable items, dropping non-videos and small samples.
+// seen is called with the running count each time a new item is found.
+func collect(rootPath string, entries []walkEntry, flatBluray map[string]bool, seen func(int)) map[string]*item {
+	items := map[string]*item{}
 	for _, en := range entries {
-		key, kind, isDisc := discItem(root.Path, en.path, flatBluray)
+		key, kind, isDisc := discItem(rootPath, en.path, flatBluray)
 		if !isDisc {
 			if !IsVideo(en.name) {
 				continue
@@ -120,39 +149,45 @@ func Sync(ctx context.Context, store *db.Store, root db.Root, progress func(Prog
 		if it == nil {
 			it = &item{kind: kind}
 			items[key] = it
-			res.Seen++
-			if progress != nil && res.Seen%50 == 0 {
-				progress(Progress{Root: root.Path, FilesSeen: res.Seen})
-			}
+			seen(len(items))
 		}
 		it.size += en.size
 		it.mtime = max(it.mtime, en.mtime)
 	}
+	return items
+}
 
-	type found struct {
-		path, kind  string
-		size, mtime int64
-	}
-	var added []found
-	type changed struct{ id, size, mtime int64 }
-	var updated []changed
+type foundItem struct {
+	path, kind  string
+	size, mtime int64
+}
+
+type changedFile struct{ id, size, mtime int64 }
+
+// diff compares the items with the index: new ones (sorted by path), and indexed files whose
+// size or mtime changed. Every item still on disk is deleted from existing, which is left
+// holding the files that are gone.
+func diff(items map[string]*item, existing map[string]db.FileStat) ([]foundItem, []changedFile) {
+	var added []foundItem
+	var updated []changedFile
 	for path, it := range items {
 		if old, ok := existing[path]; ok {
 			delete(existing, path)
 			if old.Size != it.size || old.MTime != it.mtime {
-				updated = append(updated, changed{old.ID, it.size, it.mtime})
+				updated = append(updated, changedFile{old.ID, it.size, it.mtime})
 			}
 			continue
 		}
-		added = append(added, found{path, it.kind, it.size, it.mtime})
+		added = append(added, foundItem{path, it.kind, it.size, it.mtime})
 	}
 	// Deterministic insert order (map iteration is random).
 	sort.Slice(added, func(i, j int) bool { return added[i].path < added[j].path })
-	if progress != nil {
-		progress(Progress{Root: root.Path, FilesSeen: res.Seen})
-	}
+	return added, updated
+}
 
-	err = store.Tx(ctx, func(tx *db.Tx) error {
+// apply writes the changes in one transaction, then drops titles left without files.
+func apply(ctx context.Context, store *db.Store, root db.Root, added []foundItem, updated []changedFile, gone map[string]db.FileStat) error {
+	return store.Tx(ctx, func(tx *db.Tx) error {
 		for _, f := range added {
 			id := Identify(root.Path, f.path, root.Category)
 			titleID, err := tx.FindOrCreateTitle(ctx, root.Category, id.GroupKey, id.Year, id.Title)
@@ -171,19 +206,14 @@ func Sync(ctx context.Context, store *db.Store, root db.Root, progress func(Prog
 				return err
 			}
 		}
-		for _, gone := range existing {
-			if err := tx.DeleteFile(ctx, gone.ID); err != nil {
+		for _, f := range gone {
+			if err := tx.DeleteFile(ctx, f.ID); err != nil {
 				return err
 			}
 		}
 		_, err := tx.DeleteOrphanTitles(ctx)
 		return err
 	})
-	if err != nil {
-		return res, err
-	}
-	res.Added, res.Updated, res.Removed = len(added), len(updated), len(existing)
-	return res, store.MarkRootScanned(ctx, root.ID, true)
 }
 
 // Identity is how a file is grouped into a title before any TMDB lookup.
@@ -214,56 +244,9 @@ func Identify(rootPath, filePath string, cat db.Category) Identity {
 
 	switch cat {
 	case db.TVShows:
-		// The show is the top-level folder under the root ("Friends/The Reunion/x.mkv" is
-		// still Friends); the nearest season-like folder gives the season number.
-		folderSeason := 0
-		for _, d := range dirs {
-			if n, ok := ParseSeasonFolder(d); ok {
-				folderSeason = n
-				break
-			}
-		}
-		var showDir string
-		if len(dirs) > 0 {
-			if _, isSeason := ParseSeasonFolder(dirs[len(dirs)-1]); !isSeason {
-				showDir = dirs[len(dirs)-1]
-			}
-		}
-		if p.Season == 0 && folderSeason > 0 {
-			p.Season = folderSeason
-		}
-		if p.Episode == 0 && p.Season > 0 {
-			stem := strings.TrimSuffix(base, filepath.Ext(base))
-			if m := reLeadingNumber.FindStringSubmatch(stem); m != nil {
-				p.Episode = atoi(m[1])
-			}
-		}
-		// A show folder ("Show/Season 1/...", "Show.S01.1080p/...") names the show more
-		// reliably than episode filenames, which are often abbreviated or episode titles.
-		if showDir != "" {
-			sp := Parse(showDir)
-			if t := reTrailingSeason.ReplaceAllString(sp.Title, ""); t != "" {
-				p.Title, p.Year = t, sp.Year
-			}
-		}
+		p = fromShowFolders(p, base, dirs)
 	default:
-		// Curated "Title (Year)" folders name movies better than release filenames.
-		// Use the top-most folder that carries a year; otherwise keep the filename.
-		named := false
-		for i := len(dirs) - 1; i >= 0; i-- {
-			if dp := Parse(dirs[i]); dp.Year > 0 && dp.Title != "" {
-				p.Title, p.Year = dp.Title, dp.Year
-				named = true
-				break
-			}
-		}
-		// No year anywhere: the top-level folder still groups multi-part items
-		// ("Marcus King - Four Of a Kind/…July 13th.mp4", "…July 20th.mp4").
-		if !named && p.Year == 0 && len(dirs) > 0 {
-			if dp := Parse(dirs[len(dirs)-1]); dp.Title != "" {
-				p.Title = dp.Title
-			}
-		}
+		p = fromMovieFolders(p, dirs)
 	}
 
 	if p.Title == "" {
@@ -274,4 +257,63 @@ func Identify(rootPath, filePath string, cat db.Category) Identity {
 		key = strings.ToLower(base)
 	}
 	return Identity{Parsed: p, GroupKey: key}
+}
+
+// fromShowFolders fills in what an episode's filename lacks from its folders (dirs, nearest
+// first): the show is the top-level folder under the root ("Friends/The Reunion/x.mkv" is
+// still Friends) and the nearest season-like folder gives the season number.
+func fromShowFolders(p Parsed, base string, dirs []string) Parsed {
+	folderSeason := 0
+	for _, d := range dirs {
+		if n, ok := ParseSeasonFolder(d); ok {
+			folderSeason = n
+			break
+		}
+	}
+	var showDir string
+	if len(dirs) > 0 {
+		if _, isSeason := ParseSeasonFolder(dirs[len(dirs)-1]); !isSeason {
+			showDir = dirs[len(dirs)-1]
+		}
+	}
+	if p.Season == 0 && folderSeason > 0 {
+		p.Season = folderSeason
+	}
+	if p.Episode == 0 && p.Season > 0 {
+		stem := strings.TrimSuffix(base, filepath.Ext(base))
+		if m := reLeadingNumber.FindStringSubmatch(stem); m != nil {
+			p.Episode = atoi(m[1])
+		}
+	}
+	// A show folder ("Show/Season 1/...", "Show.S01.1080p/...") names the show more
+	// reliably than episode filenames, which are often abbreviated or episode titles.
+	if showDir != "" {
+		sp := Parse(showDir)
+		if t := reTrailingSeason.ReplaceAllString(sp.Title, ""); t != "" {
+			p.Title, p.Year = t, sp.Year
+		}
+	}
+	return p
+}
+
+// fromMovieFolders takes a movie's (or concert's) title from its folders (dirs, nearest first).
+func fromMovieFolders(p Parsed, dirs []string) Parsed {
+	// Curated "Title (Year)" folders name movies better than release filenames.
+	// Use the top-most folder that carries a year; otherwise keep the filename.
+	named := false
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if dp := Parse(dirs[i]); dp.Year > 0 && dp.Title != "" {
+			p.Title, p.Year = dp.Title, dp.Year
+			named = true
+			break
+		}
+	}
+	// No year anywhere: the top-level folder still groups multi-part items
+	// ("Marcus King - Four Of a Kind/…July 13th.mp4", "…July 20th.mp4").
+	if !named && p.Year == 0 && len(dirs) > 0 {
+		if dp := Parse(dirs[len(dirs)-1]); dp.Title != "" {
+			p.Title = dp.Title
+		}
+	}
+	return p
 }
