@@ -26,6 +26,19 @@ object FollowFocusScroll : BringIntoViewSpec {
 }
 
 /**
+ * [FollowFocusScroll] for a list of titled rows under a fixed header: the focused card stops
+ * [marginPx] below the top, so its row's title stays readable. 5% of such a short list is less
+ * than the title needs, which cut it in half.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+class TitledRowsScroll(private val marginPx: Float) : BringIntoViewSpec {
+    @Suppress("DEPRECATION")
+    override val scrollAnimationSpec: AnimationSpec<Float> = snap()
+
+    override fun calculateScrollDistance(offset: Float, size: Float, containerSize: Float): Float = offset - marginPx
+}
+
+/**
  * For pages of forms and cards (Settings): scroll only when the focused item isn't fully on
  * screen, and then just enough to show it. Following focus would scroll on the first move
  * into the page and hide its heading.

@@ -286,7 +286,7 @@ fun ShowSourcesScreen(show: DiscoverItem, at: EpisodeAt?) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.Bottom) {
                     Text("Choose a stream", style = MaterialTheme.typography.headlineLarge, color = LookeeColors.Text)
-                    Text("YTS and EZTV first · most seeded first", style = MaterialTheme.typography.bodySmall, color = LookeeColors.Muted)
+                    Text("Fast sources first · most seeded first", style = MaterialTheme.typography.bodySmall, color = LookeeColors.Muted)
                 }
                 if (sel != null) {
                     Text(

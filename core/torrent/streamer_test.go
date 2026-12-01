@@ -277,3 +277,28 @@ func TestDroppedPeerIsDialedAgain(t *testing.T) {
 		t.Fatalf("Seen = %d", sess.Seen())
 	}
 }
+
+// Stats are sampled while a session is still picking its file and starting its server
+// (the report loop starts before the metadata wait), so whatever serve sets must be set
+// under the lock. With a fast ticker the race detector caught serve writing s.file bare.
+func TestStatsSampledWhileServing(t *testing.T) {
+	if testing.Short() {
+		t.Skip("end-to-end torrent test")
+	}
+	old := reportEvery
+	reportEvery = 50 * time.Microsecond
+	defer func() { reportEvery = old }()
+
+	torrentFile, _ := seedTorrent(t, make([]byte, 2<<20))
+	for range 40 {
+		sess, err := Start(context.Background(), Config{CacheRoot: t.TempDir(), BufferBytes: 1 << 20, Readahead: 1 << 20}, torrentFile, -1, func(Stats) {})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st := sess.Stats(); st.VideoFilesCount != 1 || st.FileName == "" {
+			t.Errorf("stats after start: %+v", st)
+		}
+		time.Sleep(5 * time.Millisecond) // a few samples with the file set
+		sess.Stop()
+	}
+}

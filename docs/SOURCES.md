@@ -32,11 +32,11 @@ Create `app/src/main/assets/sources.local.json`. The path is git-ignored, so it 
 
 A YTS address works if `<address>/api/v2/list_movies.json?query_term=sintel` returns JSON with `"status":"ok"`. An EZTV address works if `<address>/api/get-torrents?imdb_id=0903747` returns JSON with `torrents_count`. Landing pages and "official" look-alike sites usually fail this test.
 
-## More sites (Pirate Bay and others)
+## More sites (through an indexer)
 
-These have no clean API of their own. Run **Prowlarr** or **Jackett** on a computer on your network: they search many sites and expose them as one Torznab address, which goes in `torznab_urls`. A Stremio add-on's `manifest.json` address works too, in `stremio_addons` (an install link, `stremio://…/manifest.json`, is read as `https://`).
+Most sites have no clean API of their own. Run **Prowlarr** or **Jackett** on a computer on your network: they search many sites and expose them as one Torznab address, which goes in `torznab_urls`. A Stremio add-on's `manifest.json` address works too, in `stremio_addons` (an install link, `stremio://…/manifest.json`, is read as `https://`).
 
-**Which answer first.** YTS and EZTV are asked first and listed as soon as they answer (usually in a second or two). Torznab, Stremio add-ons and search pages are asked at the same time and added below when they answer, so a slow or broken one never holds the list back.
+**Which answer first.** The YTS- and EZTV-style APIs (the fast sources) are asked first and listed as soon as they answer (usually in a second or two). Torznab, Stremio add-ons and search pages are asked at the same time and added below when they answer, so a slow or broken one never holds the list back.
 
 **Stremio add-ons** answer two ways:
 

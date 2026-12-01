@@ -2,7 +2,9 @@ package com.lookee.tv.ui.discover
 
 import androidx.compose.foundation.Canvas
 import com.lookee.tv.ui.navigation.LocalNavInset
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -44,6 +47,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -67,6 +71,8 @@ import com.lookee.tv.data.StreamStats
 import com.lookee.tv.data.TorrentResult
 import com.lookee.tv.data.TorrentSearch
 import com.lookee.tv.ui.components.Alert
+import com.lookee.tv.ui.navigation.FollowFocusScroll
+import com.lookee.tv.ui.navigation.TitledRowsScroll
 import com.lookee.tv.ui.components.ButtonStyle
 import com.lookee.tv.ui.components.EmptyState
 import com.lookee.tv.ui.components.ImageBadge
@@ -187,7 +193,7 @@ internal fun mergeTorrents(first: List<TorrentResult>, more: List<TorrentResult>
     return first + more.filter { seen.add(it.infoHash) }
 }
 
-@OptIn(ExperimentalComposeUiApi::class)
+@OptIn(ExperimentalComposeUiApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun DiscoverScreen() {
     val app = LookeeApp.from(LocalContext.current)
@@ -214,6 +220,9 @@ fun DiscoverScreen() {
             Modifier.padding(start = ScreenInset, end = ScreenInset, top = 16.dp, bottom = 20.dp),
             trailing = { SearchField(state.query, vm::setQuery, "Search movies, shows and concerts", Modifier.width(420.dp)) },
         )
+        val titleMargin = with(LocalDensity.current) { 48.dp.toPx() }
+        val scroll = remember(titleMargin) { TitledRowsScroll(titleMargin) }
+        CompositionLocalProvider(LocalBringIntoViewSpec provides scroll) {
         LazyColumn(contentPadding = PaddingValues(top = 8.dp, bottom = 48.dp), verticalArrangement = Arrangement.spacedBy(32.dp)) {
             val results = state.results
             if (results != null) {
@@ -248,10 +257,11 @@ fun DiscoverScreen() {
             }
         }
         }
+        }
     }
 }
 
-@OptIn(ExperimentalComposeUiApi::class)
+@OptIn(ExperimentalComposeUiApi::class, ExperimentalFoundationApi::class)
 @Composable
 private fun DiscoverRow(title: String, items: List<DiscoverItem>, open: (DiscoverItem) -> Unit) {
     Column {
@@ -264,6 +274,8 @@ private fun DiscoverRow(title: String, items: List<DiscoverItem>, open: (Discove
             // The first card may not be composed (scrolled away, or the row is still empty):
             // asking an unattached requester for focus crashes, so fall back to the default.
             var firstAttached by remember { mutableStateOf(false) }
+            // Sideways the row follows focus as everywhere; only the list has the title margin.
+            CompositionLocalProvider(LocalBringIntoViewSpec provides FollowFocusScroll) {
             LazyRow(Modifier.focusRestorer { if (firstAttached) first else FocusRequester.Default }, horizontalArrangement = Arrangement.spacedBy(16.dp), contentPadding = RowPadding) {
                 itemsIndexed(items, key = { _, it -> "${it.kind}/${it.id}" }) { i, item ->
                 if (i == 0) {
@@ -287,6 +299,7 @@ private fun DiscoverRow(title: String, items: List<DiscoverItem>, open: (Discove
                     },
                 )
                 }
+            }
             }
         }
     }
@@ -374,7 +387,7 @@ fun SourcesScreen(item: DiscoverItem, at: EpisodeAt? = null) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.Bottom) {
                     Text("Choose a stream", style = MaterialTheme.typography.headlineLarge, color = LookeeColors.Text)
-                    Text("YTS and EZTV first · most seeded first", style = MaterialTheme.typography.bodySmall, color = LookeeColors.Muted)
+                    Text("Fast sources first · most seeded first", style = MaterialTheme.typography.bodySmall, color = LookeeColors.Muted)
                 }
                 StreamList(
                     results = results,
@@ -437,7 +450,7 @@ internal fun MoreSourcesNote(found: Boolean) {
     Row(Modifier.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Box(Modifier.size(8.dp).clip(RoundedCornerShape(50)).background(violet))
         Text(
-            if (found) "Asking your other sources too…" else "Nothing from YTS or EZTV. Asking your other sources…",
+            if (found) "Asking your other sources too…" else "Nothing from the fast sources. Asking your other sources…",
             style = MaterialTheme.typography.bodySmall,
             color = LookeeColors.Muted,
         )

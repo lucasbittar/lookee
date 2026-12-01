@@ -78,7 +78,7 @@ Subtitles next to the video come on by themselves in your language. Missing one?
 ### Stream what you don't have
 
 <p align="center">
-  <img src="docs/screenshots/discover.webp" alt="Discover: this week's trending movies, each marked Stream" width="100%">
+  <img src="docs/screenshots/discover.webp" alt="Discover: a search for Sintel, with its title and the streams found" width="100%">
 </p>
 
 Discover shows what's trending and searches everything TMDB knows. Pick a title, then a source by quality and seeders, and it starts playing while it downloads. When you stop, the downloaded pieces are deleted, so the box's storage stays free. lookee ships with no sources: you add your own.
@@ -127,7 +127,7 @@ Then add your drive's folders under **Library** and pick what each one holds: Mo
 
 lookee is two pieces. A **Go core** does the heavy lifting: scanning the drive, parsing filenames, TMDB, SQLite, subtitles, disc rips and torrent streaming over a local HTTP server. A thin **Kotlin app** in Jetpack Compose for TV draws the screens and plays the video. The core compiles to an Android library with `gomobile bind` and speaks JSON to the app ([ARCHITECTURE.md](docs/ARCHITECTURE.md) has the diagram).
 
-You'll need Go 1.26+, JDK 17, the Android SDK with NDK r28, and `gomobile`; `make doctor` checks them. From a clean clone, one command runs the whole pipeline: Go tests and lint, the Android library, Android lint, Kotlin tests and a debug APK.
+You'll need Go 1.27.4 (the version `core/go.mod` pins; 1.26.0 builds an APK that Android 9 kills), JDK 17, the Android SDK with NDK r28, and `gomobile`; `make doctor` checks them. From a clean clone, one command runs the whole pipeline: Go tests and lint, the Android library, Android lint, Kotlin tests and a debug APK.
 
 ```bash
 make all

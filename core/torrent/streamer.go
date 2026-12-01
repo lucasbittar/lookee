@@ -38,6 +38,9 @@ const (
 // redialEvery is how often dropped peers are dialed again (a variable for tests).
 var redialEvery = 10 * time.Second
 
+// reportEvery is how often stats are sampled and reported (a variable for tests).
+var reportEvery = time.Second
+
 // ErrNoVideo is returned when a torrent contains no playable video file.
 var ErrNoVideo = errors.New("torrent has no video file")
 
@@ -167,11 +170,15 @@ func (s *Session) addSource(source string) error {
 // serve picks the file to play (fileIndex < 0 = the largest video), asks for both its ends
 // first and starts its loopback server.
 func (s *Session) serve(fileIndex int) error {
-	var err error
-	s.file, s.stats.VideoFilesCount, err = pickFile(s.tor.Files(), fileIndex, s.cfg.Season, s.cfg.Episode)
+	f, videos, err := pickFile(s.tor.Files(), fileIndex, s.cfg.Season, s.cfg.Episode)
 	if err != nil {
 		return err
 	}
+	// The report loop is already sampling (it started before the metadata wait), and it
+	// reads the file under the lock.
+	s.mu.Lock()
+	s.file, s.stats.VideoFilesCount = f, videos
+	s.mu.Unlock()
 	// Fetch both ends first: players read the container index (MP4 moov, MKV cues) before
 	// they can start, and it is often at the end of the file.
 	begin, end := s.file.BeginPieceIndex(), s.file.EndPieceIndex()
@@ -353,7 +360,7 @@ func (s *Session) Stop() {
 }
 
 func (s *Session) reportLoop() {
-	tick := time.NewTicker(time.Second)
+	tick := time.NewTicker(reportEvery)
 	defer tick.Stop()
 	for {
 		select {
