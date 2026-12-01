@@ -74,9 +74,9 @@ func (c *cli) torrents(args []string) error {
 	var err error
 	switch {
 	case *tmdbID > 0:
-		res, err = c.e.SearchTorrents(c.ctx, *kind, *tmdbID, *season, *episode)
+		res, err = c.e.SearchTorrents(c.ctx, *kind, *tmdbID, *season, *episode, engine.TierAll)
 	case len(pos) > 0:
-		res, err = c.e.SearchTorrentsText(c.ctx, *kind, strings.Join(pos, " "))
+		res, err = c.e.SearchTorrentsText(c.ctx, *kind, strings.Join(pos, " "), engine.TierAll)
 	default:
 		return errors.New("usage: torrents <text> | torrents --tmdb ID --kind movie|tv")
 	}
@@ -120,7 +120,7 @@ func (c *cli) stream(args []string) error {
 	}
 
 	tty := isTerminal(os.Stdout)
-	st, err := c.e.StartStream(c.ctx, pos[0], *fileIdx, func(s torrent.Stats) {
+	st, err := c.e.StartStream(c.ctx, pos[0], *fileIdx, 0, 0, func(s torrent.Stats) {
 		if c.json {
 			return
 		}

@@ -226,12 +226,6 @@ func TestDroppedPeerIsDialedAgain(t *testing.T) {
 	if testing.Short() {
 		t.Skip("end-to-end torrent test")
 	}
-	if raceEnabled {
-		// anacrolix/torrent v1.63.0 races inside its own file storage when a dropped peer's
-		// pieces are marked incomplete (storage/file-io-classic.go closeWriterLocked), and
-		// this test drops a peer mid-download on purpose. It runs without -race.
-		t.Skip("upstream data race in anacrolix file storage")
-	}
 	old := redialEvery
 	redialEvery = 500 * time.Millisecond
 	defer func() { redialEvery = old }()

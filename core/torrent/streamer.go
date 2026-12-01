@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	g "github.com/anacrolix/generics"
 	atorrent "github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
 	"github.com/anacrolix/torrent/storage"
@@ -48,6 +49,9 @@ type Config struct {
 	MaxConns    int
 	BufferBytes int64
 	Logger      *slog.Logger // optional; torrent library chatter is discarded otherwise
+	// An episode to play from a season pack, when the file isn't picked by index: the file
+	// named for it ("S01E02"), else the largest video. 0 = no episode.
+	Season, Episode int
 
 	addPeers []string // tests only: peers to connect to directly
 }
@@ -164,7 +168,7 @@ func (s *Session) addSource(source string) error {
 // first and starts its loopback server.
 func (s *Session) serve(fileIndex int) error {
 	var err error
-	s.file, s.stats.VideoFilesCount, err = pickFile(s.tor.Files(), fileIndex)
+	s.file, s.stats.VideoFilesCount, err = pickFile(s.tor.Files(), fileIndex, s.cfg.Season, s.cfg.Episode)
 	if err != nil {
 		return err
 	}
@@ -217,6 +221,12 @@ func newClient(cfg Config, dir string) (*atorrent.Client, error) {
 		PieceCompletion: storage.NewMapPieceCompletion(),
 		// Never mmap: a 32-bit process cannot map a multi-GB file.
 		DisableMmap: true,
+		// No ".part" names: the library renames a file between "x.mkv.part" and "x.mkv" as its
+		// pieces complete or not, and a piece being hashed during a rename failed its check
+		// ("seeking to start of extent: … .part: file already closed"). On the box that left
+		// buffers stuck (96% with peers and no download) and pieces downloaded twice. The
+		// session directory is deleted at the end anyway, so the names gain nothing.
+		UsePartFiles: g.Some(false),
 	})
 	tc.Seed = false
 	tc.ListenPort = 0
@@ -456,8 +466,8 @@ func (s *Session) bufferPercentLocked() float64 {
 }
 
 // pickFile chooses the requested file, or the largest video file.
-func pickFile(files []*atorrent.File, index int) (*atorrent.File, int, error) {
-	var best *atorrent.File
+func pickFile(files []*atorrent.File, index, season, episode int) (*atorrent.File, int, error) {
+	var best, named *atorrent.File
 	videos := 0
 	for _, f := range files {
 		if !scanner.IsVideo(f.Path()) {
@@ -467,6 +477,10 @@ func pickFile(files []*atorrent.File, index int) (*atorrent.File, int, error) {
 		if best == nil || f.Length() > best.Length() {
 			best = f
 		}
+		// The largest file named for the episode: a pack may hold its sample too.
+		if episode > 0 && holdsEpisode(f.Path(), season, episode) && (named == nil || f.Length() > named.Length()) {
+			named = f
+		}
 	}
 	if index >= 0 {
 		if index >= len(files) {
@@ -474,11 +488,26 @@ func pickFile(files []*atorrent.File, index int) (*atorrent.File, int, error) {
 		}
 		return files[index], videos, nil
 	}
+	if named != nil {
+		return named, videos, nil
+	}
 	if best == nil {
 		return nil, 0, ErrNoVideo
 	}
 	return best, videos, nil
 }
+
+// holdsEpisode reports whether a file's name says it is that episode (season 0 = any).
+func holdsEpisode(path string, season, episode int) bool {
+	p := scanner.Parse(filepath.Base(path))
+	if p.Episode == 0 || (season > 0 && p.Season != 0 && p.Season != season) {
+		return false
+	}
+	return episode >= p.Episode && episode <= max(p.Episode, p.EpisodeEnd)
+}
+
+// Want is the episode this session was asked to play from a pack (0, 0 = none).
+func (s *Session) Want() (season, episode int) { return s.cfg.Season, s.cfg.Episode }
 
 func indexOf(files []*atorrent.File, f *atorrent.File) int {
 	for i, x := range files {

@@ -7,6 +7,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,10 +21,20 @@ import (
 // ErrNoTorrentSources is returned when no indexer is configured.
 var ErrNoTorrentSources = errors.New("no torrent sources configured: add one in Settings")
 
-// providersFrom builds indexer clients from settings. None are built in: every URL is
-// configured by the user, so the app ships neutral and survives indexers moving domains.
-func providersFrom(s map[string]string) []torrent.Provider {
-	var ps []torrent.Provider
+// Source tiers. YTS and EZTV answer fast JSON and come first; the rest (Torznab, Stremio
+// add-ons, search pages) are slower and often down, so the UI asks for them alongside and
+// adds what they find, without waiting on them before showing anything.
+const (
+	TierAll   = ""
+	TierMain  = "main"
+	TierExtra = "extra"
+)
+
+// sourcesFrom builds indexer clients from settings, split into tiers. None are built in:
+// every URL is configured by the user, so the app ships neutral and survives indexers
+// moving domains. Search pages answer free-text searches only (text): what they hold never
+// appears among a TMDB title's sources.
+func sourcesFrom(s map[string]string, text bool) (main, extra []torrent.Provider) {
 	// YTS and EZTV accept several addresses, one per line: mirrors tried in order.
 	var yts, eztv torrent.Mirrors
 	for _, u := range lines(s[KeyYTSURL]) {
@@ -32,33 +44,62 @@ func providersFrom(s map[string]string) []torrent.Provider {
 		eztv = append(eztv, torrent.EZTV{BaseURL: u})
 	}
 	if len(yts) > 0 {
-		ps = append(ps, yts)
+		main = append(main, yts)
 	}
 	if len(eztv) > 0 {
-		ps = append(ps, eztv)
+		main = append(main, eztv)
 	}
 	for i, u := range lines(s[KeyTorznabURLs]) {
-		ps = append(ps, torrent.Torznab{Label: fmt.Sprintf("torznab%d", i+1), URL: u})
+		extra = append(extra, torrent.Torznab{Label: fmt.Sprintf("torznab%d", i+1), URL: u})
 	}
 	for i, u := range lines(s[KeyStremioAddons]) {
-		ps = append(ps, torrent.Stremio{Label: fmt.Sprintf("addon%d", i+1), BaseURL: u})
+		extra = append(extra, torrent.Stremio{Label: fmt.Sprintf("addon%d", i+1), BaseURL: u})
 	}
-	return ps
-}
-
-// textProvidersFrom adds the search pages, which answer free-text searches only: what they
-// hold never appears among a TMDB title's sources.
-func textProvidersFrom(s map[string]string) []torrent.Provider {
-	ps := providersFrom(s)
+	if !text {
+		return main, extra
+	}
 	for i, u := range lines(s[KeySearchPages]) {
 		// Results name the site they came from; it only ever shows on the user's own TV.
 		label := fmt.Sprintf("page%d", i+1)
 		if pu, err := url.Parse(strings.Replace(u, "{query}", "x", 1)); err == nil && pu.Hostname() != "" {
 			label = strings.TrimPrefix(pu.Hostname(), "www.")
 		}
-		ps = append(ps, torrent.SearchPage{Label: label, Template: u})
+		extra = append(extra, torrent.SearchPage{Label: label, Template: u})
 	}
-	return ps
+	return main, extra
+}
+
+// providersFrom is every source a TMDB title is looked up in.
+func providersFrom(s map[string]string) []torrent.Provider {
+	main, extra := sourcesFrom(s, false)
+	return append(main, extra...)
+}
+
+// textProvidersFrom is every source typed words are looked up in.
+func textProvidersFrom(s map[string]string) []torrent.Provider {
+	main, extra := sourcesFrom(s, true)
+	return append(main, extra...)
+}
+
+// ErrBadTier is returned for a source tier other than TierAll, TierMain or TierExtra.
+var ErrBadTier = errors.New("tier must be \"\", \"main\" or \"extra\"")
+
+// tierOf picks the sources of one tier. ErrNoTorrentSources means none are configured at
+// all; a tier with none of its own is empty, not an error (the other tier answers).
+func tierOf(s map[string]string, text bool, tier string) ([]torrent.Provider, error) {
+	main, extra := sourcesFrom(s, text)
+	if len(main)+len(extra) == 0 {
+		return nil, ErrNoTorrentSources
+	}
+	switch tier {
+	case TierAll:
+		return append(main, extra...), nil
+	case TierMain:
+		return main, nil
+	case TierExtra:
+		return extra, nil
+	}
+	return nil, ErrBadTier
 }
 
 func lines(s string) []string {
@@ -71,18 +112,6 @@ func lines(s string) []string {
 	return out
 }
 
-func (e *Engine) providers(ctx context.Context) ([]torrent.Provider, error) {
-	all, err := e.store.AllSettings(ctx)
-	if err != nil {
-		return nil, err
-	}
-	ps := providersFrom(all)
-	if len(ps) == 0 {
-		return nil, ErrNoTorrentSources
-	}
-	return ps, nil
-}
-
 // TorrentSearch is the result of a torrent search. Errors from individual sources are
 // reported as warnings so partial results still reach the UI.
 type TorrentSearch struct {
@@ -90,15 +119,19 @@ type TorrentSearch struct {
 	Warnings []string         `json:"warnings,omitempty"`
 }
 
-// SearchTorrents finds torrents for a TMDB movie or episode. kind is "movie" or "tv";
-// season/episode apply to TV.
-func (e *Engine) SearchTorrents(ctx context.Context, kind string, tmdbID int64, season, episode int) (TorrentSearch, error) {
+// SearchTorrents finds torrents for a TMDB movie or episode in one tier of sources (see
+// TierMain). kind is "movie" or "tv"; season/episode apply to TV.
+func (e *Engine) SearchTorrents(ctx context.Context, kind string, tmdbID int64, season, episode int, tier string) (TorrentSearch, error) {
 	if kind != db.KindMovie && kind != db.KindTV {
 		return TorrentSearch{}, fmt.Errorf("kind must be %q or %q", db.KindMovie, db.KindTV)
 	}
-	ps, err := e.providers(ctx)
+	all, err := e.store.AllSettings(ctx)
 	if err != nil {
 		return TorrentSearch{}, err
+	}
+	ps, err := tierOf(all, false, tier)
+	if err != nil || len(ps) == 0 {
+		return TorrentSearch{Results: []torrent.Result{}}, err
 	}
 	client, err := e.tmdb(ctx)
 	if err != nil {
@@ -113,27 +146,27 @@ func (e *Engine) SearchTorrents(ctx context.Context, kind string, tmdbID int64, 
 		e.log.Warn("imdb id lookup", "kind", kind, "tmdb", tmdbID, "err", err)
 	}
 	q := torrent.Query{Kind: kind, Title: d.Title, Year: d.Year, IMDbID: imdb, Season: season, Episode: episode}
-	return e.runSearch(ctx, ps, q)
+	return e.runSearch(ctx, ps, q, tier)
 }
 
-// SearchTorrentsText searches indexers by free text (concerts, things TMDB lacks).
-func (e *Engine) SearchTorrentsText(ctx context.Context, kind, text string) (TorrentSearch, error) {
+// SearchTorrentsText searches one tier of sources by free text (concerts, things TMDB lacks).
+func (e *Engine) SearchTorrentsText(ctx context.Context, kind, text, tier string) (TorrentSearch, error) {
 	all, err := e.store.AllSettings(ctx)
 	if err != nil {
 		return TorrentSearch{}, err
 	}
-	ps := textProvidersFrom(all)
-	if len(ps) == 0 {
-		return TorrentSearch{}, ErrNoTorrentSources
+	ps, err := tierOf(all, true, tier)
+	if err != nil || len(ps) == 0 {
+		return TorrentSearch{Results: []torrent.Result{}}, err
 	}
 	if kind == "" {
 		kind = db.KindMovie
 	}
 	q := torrent.Query{Kind: kind, Title: text}
-	if len(lines(all[KeyStremioAddons])) > 0 {
+	if tier != TierMain && len(lines(all[KeyStremioAddons])) > 0 {
 		q.Candidates = e.textCandidates(ctx, text)
 	}
-	return e.runSearch(ctx, ps, q)
+	return e.runSearch(ctx, ps, q, tier)
 }
 
 // maxCandidates is how many TMDB matches for typed words are offered to Stremio add-ons.
@@ -181,25 +214,47 @@ func (e *Engine) textCandidates(ctx context.Context, text string) []torrent.Cand
 	return out
 }
 
-func (e *Engine) runSearch(ctx context.Context, ps []torrent.Provider, q torrent.Query) (TorrentSearch, error) {
+func (e *Engine) runSearch(ctx context.Context, ps []torrent.Provider, q torrent.Query, tier string) (TorrentSearch, error) {
+	start := time.Now()
 	res, err := torrent.Search(ctx, ps, q)
 	out := TorrentSearch{Results: res}
 	if out.Results == nil {
 		out.Results = []torrent.Result{}
 	}
+	tagEpisodes(out.Results)
 	if err != nil {
 		out.Warnings = append(out.Warnings, strings.Split(err.Error(), "\n")...)
-		e.log.Warn("torrent search", "query", q.Title, "imdb", q.IMDbID, "err", err)
+		e.log.Warn("torrent search", "query", q.Title, "imdb", q.IMDbID, "tier", tier, "err", err)
 	}
-	e.log.Info("torrent search", "query", q.Title, "imdb", q.IMDbID, "results", len(out.Results))
+	e.log.Info("torrent search", "query", q.Title, "imdb", q.IMDbID, "tier", tier, "results", len(out.Results), "took", time.Since(start).Round(time.Millisecond).String())
 	return out, nil
 }
+
+// tagEpisodes reads each result's season and episode from its name ("S01E02"; a season
+// pack has a season and no episode), so a show's streams can be listed per episode.
+func tagEpisodes(rs []torrent.Result) {
+	for i := range rs {
+		p := scanner.Parse(rs[i].Title)
+		rs[i].Season, rs[i].Episode, rs[i].EpisodeEnd = p.Season, p.Episode, p.EpisodeEnd
+		if p.Episode > 0 {
+			continue
+		}
+		if m := reSeasonPack.FindStringSubmatch(rs[i].Title); m != nil {
+			rs[i].Season, _ = strconv.Atoi(m[1] + m[2])
+		}
+	}
+}
+
+// reSeasonPack finds a whole season in a name: "Show.S01.1080p", "Show Season 2 Complete".
+var reSeasonPack = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:s(\d{1,2})|season[ ._-]?(\d{1,2}))(?:[^a-z0-9]|$)`)
 
 // StartStream starts streaming a magnet link or .torrent file, replacing any current
 // stream. fileIndex < 0 picks the largest video. onStats receives JSON-friendly stats
 // about once a second until the stream stops. Starting the stream that was just stopped
 // picks it up again, with its pieces and peers.
-func (e *Engine) StartStream(ctx context.Context, source string, fileIndex int, onStats func(torrent.Stats)) (torrent.Stats, error) {
+//
+// season and episode name the episode wanted from a season pack when fileIndex < 0 (0 = none).
+func (e *Engine) StartStream(ctx context.Context, source string, fileIndex, season, episode int, onStats func(torrent.Stats)) (torrent.Stats, error) {
 	e.StopStream()
 	// A search-page result: its magnet (or .torrent) is on its own page, read now.
 	if page, ok := strings.CutPrefix(source, torrent.PagePrefix); ok {
@@ -210,7 +265,7 @@ func (e *Engine) StartStream(ctx context.Context, source string, fileIndex int, 
 		}
 		source = resolved
 	}
-	if sess := e.unpark(torrent.SourceKey(source), fileIndex); sess != nil {
+	if sess := e.unpark(torrent.SourceKey(source), fileIndex, season, episode); sess != nil {
 		sess.SetOnStats(onStats)
 		if err := e.adopt(ctx, sess); err != nil {
 			return torrent.Stats{State: "error", Error: err.Error()}, err
@@ -220,8 +275,9 @@ func (e *Engine) StartStream(ctx context.Context, source string, fileIndex int, 
 		return st, nil
 	}
 	e.dropParked()
-	e.log.Info("stream start", "source", sourceLabel(source), "fileIndex", fileIndex)
-	sess, err := torrent.Start(ctx, torrent.Config{CacheRoot: e.opts.StreamCacheDir, Logger: e.log}, source, fileIndex, onStats)
+	e.log.Info("stream start", "source", sourceLabel(source), "fileIndex", fileIndex, "season", season, "episode", episode)
+	cfg := torrent.Config{CacheRoot: e.opts.StreamCacheDir, Logger: e.log, Season: season, Episode: episode}
+	sess, err := torrent.Start(ctx, cfg, source, fileIndex, onStats)
 	if err != nil {
 		e.log.Error("stream start failed", "err", err)
 		return torrent.Stats{State: "error", Error: err.Error()}, err
@@ -305,8 +361,8 @@ func (e *Engine) StopStream() {
 	e.streamMu.Unlock()
 }
 
-// unpark returns the kept stream when it is the torrent (and file) asked for.
-func (e *Engine) unpark(key string, fileIndex int) *torrent.Session {
+// unpark returns the kept stream when it is the torrent (and file, or pack episode) asked for.
+func (e *Engine) unpark(key string, fileIndex, season, episode int) *torrent.Session {
 	e.streamMu.Lock()
 	defer e.streamMu.Unlock()
 	p := e.parked
@@ -314,6 +370,9 @@ func (e *Engine) unpark(key string, fileIndex int) *torrent.Session {
 		return nil
 	}
 	if fileIndex >= 0 && p.Stats().FileIndex != fileIndex {
+		return nil
+	}
+	if ws, we := p.Want(); fileIndex < 0 && (ws != season || we != episode) {
 		return nil
 	}
 	select {

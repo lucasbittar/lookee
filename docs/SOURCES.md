@@ -36,6 +36,8 @@ A YTS address works if `<address>/api/v2/list_movies.json?query_term=sintel` ret
 
 These have no clean API of their own. Run **Prowlarr** or **Jackett** on a computer on your network: they search many sites and expose them as one Torznab address, which goes in `torznab_urls`. A Stremio add-on's `manifest.json` address works too, in `stremio_addons` (an install link, `stremio://…/manifest.json`, is read as `https://`).
 
+**Which answer first.** YTS and EZTV are asked first and listed as soon as they answer (usually in a second or two). Torznab, Stremio add-ons and search pages are asked at the same time and added below when they answer, so a slow or broken one never holds the list back.
+
 **Stremio add-ons** answer two ways:
 
 - **A title's sources** (a movie or episode picked in Discover): its IMDb id goes to the add-on's stream endpoint.

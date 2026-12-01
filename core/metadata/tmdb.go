@@ -250,6 +250,14 @@ type Details struct {
 	BackdropURL string
 	Cast        []Cast
 	Seasons     []int
+	SeasonList  []SeasonSummary // a show's seasons with their names and sizes
+}
+
+// SeasonSummary is one season of a show, as its details list it.
+type SeasonSummary struct {
+	Number   int
+	Name     string
+	Episodes int
 }
 
 // Cast is one credited actor.
@@ -279,7 +287,9 @@ type rawDetails struct {
 		} `json:"cast"`
 	} `json:"credits"`
 	Seasons []struct {
-		SeasonNumber int `json:"season_number"`
+		SeasonNumber int    `json:"season_number"`
+		Name         string `json:"name"`
+		EpisodeCount int    `json:"episode_count"`
 	} `json:"seasons"`
 }
 
@@ -315,6 +325,7 @@ func (c *Client) Details(ctx context.Context, kind string, id int64) (Details, e
 	}
 	for _, s := range raw.Seasons {
 		d.Seasons = append(d.Seasons, s.SeasonNumber)
+		d.SeasonList = append(d.SeasonList, SeasonSummary{Number: s.SeasonNumber, Name: s.Name, Episodes: s.EpisodeCount})
 	}
 	return d, nil
 }

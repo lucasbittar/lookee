@@ -10,6 +10,20 @@
       "infoHash": "08ada5a7a6183aae1e09d831df6748d566095a10",
       "magnet": "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10",
       "fileIndex": -1
+    },
+    {
+      "provider": "eztv",
+      "title": "Love Story 2026 S01E01-E02 1080p",
+      "quality": "1080p",
+      "size": 3000000000,
+      "seeders": 40,
+      "peers": 9,
+      "infoHash": "31e5a4fad5cd8ee332df864447ccc84a60b52e6a",
+      "magnet": "magnet:?xt=urn:btih:31e5a4fad5cd8ee332df864447ccc84a60b52e6a",
+      "fileIndex": -1,
+      "season": 1,
+      "episode": 1,
+      "episodeEnd": 2
     }
   ],
   "warnings": [

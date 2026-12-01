@@ -381,6 +381,47 @@ data class TorrentResult(
     val infoHash: String = "",
     val magnet: String = "",
     val fileIndex: Int = -1,
+    /** Read from the name: an episode (0 = unknown), or a season pack's season with episode 0. */
+    val season: Int = 0,
+    val episode: Int = 0,
+    /** The last episode of a range ("S01E01-E03"); 0 for one episode. */
+    val episodeEnd: Int = 0,
+) {
+    /** Whether this torrent holds [season]x[ep]: that episode, a range over it, or its season's pack. */
+    fun holds(season: Int, ep: Int): Boolean = this.season == season &&
+        (episode == 0 || ep in episode..maxOf(episode, episodeEnd))
+
+    /** A season pack (or a range): the streamer picks the episode's file out of it. */
+    val isPack: Boolean get() = season > 0 && (episode == 0 || episodeEnd > episode)
+}
+
+/** A show's seasons and the episode to open its streams on (the core's ShowGuide). */
+@Serializable
+data class ShowGuide(
+    val seasons: List<GuideSeason> = emptyList(),
+    val start: EpisodeAt = EpisodeAt(),
+    val last: StreamedEpisode? = null,
+)
+
+@Serializable
+data class GuideSeason(val number: Int = 0, val name: String = "", val episodes: Int = 0)
+
+@Serializable
+data class EpisodeAt(val season: Int = 1, val episode: Int = 1)
+
+@Serializable
+data class StreamedEpisode(val season: Int = 0, val episode: Int = 0, val finished: Boolean = false)
+
+/** One episode of a season; [aired] is false for one announced but not out yet. */
+@Serializable
+data class GuideEpisode(
+    val season: Int = 0,
+    val episode: Int = 0,
+    val name: String = "",
+    val overview: String = "",
+    val stillUrl: String = "",
+    val airDate: String = "",
+    val aired: Boolean = false,
 )
 
 @Serializable

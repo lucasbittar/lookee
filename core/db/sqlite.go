@@ -118,6 +118,16 @@ CREATE INDEX playback_progress_recent ON playback_progress(updated_at DESC);
 `,
 	// 2: disc rips are indexed as one item each.
 	`ALTER TABLE media_files ADD COLUMN kind TEXT NOT NULL DEFAULT 'file';`,
+	// 3: the last episode streamed of each show (Discover opens the show there).
+	`
+CREATE TABLE streamed_episodes (
+	tmdb_id    INTEGER PRIMARY KEY,
+	season     INTEGER NOT NULL,
+	episode    INTEGER NOT NULL,
+	finished   INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+`,
 }
 
 // Open opens (creating if needed) the database at path and applies migrations.
@@ -752,3 +762,32 @@ func (s *Store) CountByCategory(ctx context.Context) (map[Category]int, error) {
 
 // DB exposes the connection for tests in other packages that need to adjust timestamps.
 func (s *Store) DB() *sql.DB { return s.sql }
+
+// StreamedEpisode is the last episode of a show streamed from Discover.
+type StreamedEpisode struct {
+	TMDBID   int64 `json:"-"`
+	Season   int   `json:"season"`
+	Episode  int   `json:"episode"`
+	Finished bool  `json:"finished"` // watched to the end
+}
+
+// SetStreamedEpisode records the episode of a show streamed last.
+func (s *Store) SetStreamedEpisode(ctx context.Context, e StreamedEpisode) error {
+	_, err := s.sql.ExecContext(ctx, `
+		INSERT INTO streamed_episodes(tmdb_id, season, episode, finished, updated_at) VALUES(?, ?, ?, ?, ?)
+		ON CONFLICT(tmdb_id) DO UPDATE SET season = excluded.season, episode = excluded.episode,
+			finished = excluded.finished, updated_at = excluded.updated_at`,
+		e.TMDBID, e.Season, e.Episode, e.Finished, now())
+	return err
+}
+
+// StreamedEpisode returns the show's last streamed episode, or ErrNotFound.
+func (s *Store) StreamedEpisode(ctx context.Context, tmdbID int64) (StreamedEpisode, error) {
+	e := StreamedEpisode{TMDBID: tmdbID}
+	err := s.sql.QueryRowContext(ctx, `SELECT season, episode, finished FROM streamed_episodes WHERE tmdb_id = ?`, tmdbID).
+		Scan(&e.Season, &e.Episode, &e.Finished)
+	if errors.Is(err, sql.ErrNoRows) {
+		return e, ErrNotFound
+	}
+	return e, err
+}

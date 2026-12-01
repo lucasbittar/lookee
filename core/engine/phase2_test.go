@@ -22,7 +22,7 @@ func openEngine(t *testing.T) *Engine {
 func TestNoBuiltInTorrentSources(t *testing.T) {
 	ctx := context.Background()
 	e := openEngine(t)
-	if _, err := e.SearchTorrentsText(ctx, "movie", "x"); !errors.Is(err, ErrNoTorrentSources) {
+	if _, err := e.SearchTorrentsText(ctx, "movie", "x", TierAll); !errors.Is(err, ErrNoTorrentSources) {
 		t.Fatalf("err = %v", err)
 	}
 	e.SetSetting(ctx, KeyYTSURL, "https://yts.example")

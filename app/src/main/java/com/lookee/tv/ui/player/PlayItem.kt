@@ -1,5 +1,7 @@
 package com.lookee.tv.ui.player
 
+import com.lookee.tv.data.DiscoverItem
+
 /**
  * What the player plays. [path] is a file on the drive or the core's loopback stream URL.
  * Progress is saved under [path] (the key Continue Watching resumes from).
@@ -17,6 +19,8 @@ data class PlayItem(
     val tmdbId: Long = 0,
     val kind: String = "",
     val streamFile: String = "",
+    /** An episode streamed from Discover: its show, for "Up next" (its streams page). */
+    val show: DiscoverItem? = null,
     val startMs: Long = 0,
     /** A torrent stream: the player owns it and stops it (deleting its pieces) when it closes. */
     val stream: Boolean = false,

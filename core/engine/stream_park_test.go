@@ -54,7 +54,7 @@ func TestStoppedStreamIsPickedUpAgain(t *testing.T) {
 		t.Fatalf("keys %q %q", torrent.SourceKey(a), torrent.SourceKey(b))
 	}
 
-	first, err := e.StartStream(ctx, a, -1, nil)
+	first, err := e.StartStream(ctx, a, -1, 0, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +66,7 @@ func TestStoppedStreamIsPickedUpAgain(t *testing.T) {
 		t.Fatalf("kept stream's pieces deleted: %v", err)
 	}
 
-	again, err := e.StartStream(ctx, a, -1, nil)
+	again, err := e.StartStream(ctx, a, -1, 0, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +75,7 @@ func TestStoppedStreamIsPickedUpAgain(t *testing.T) {
 	}
 
 	e.StopStream()
-	other, err := e.StartStream(ctx, b, -1, nil)
+	other, err := e.StartStream(ctx, b, -1, 0, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

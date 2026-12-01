@@ -58,7 +58,7 @@ func TestTypedSearchAsksStremioAddons(t *testing.T) {
 	e.SetSetting(ctx, KeyTMDBAPIKey, "k")
 	e.SetSetting(ctx, KeyStremioAddons, addon.URL+"/manifest.json")
 
-	res, err := e.SearchTorrentsText(ctx, "", "heat")
+	res, err := e.SearchTorrentsText(ctx, "", "heat", TierAll)
 	if err != nil || len(res.Results) != 1 || res.Results[0].Provider != "Test Add-on" || res.Results[0].Seeders != 40 {
 		t.Fatalf("heat: %+v, err %v", res, err)
 	}
@@ -72,7 +72,7 @@ func TestTypedSearchAsksStremioAddons(t *testing.T) {
 	if streams != 2 || !slices.Contains(asked, "/stream/movie/tt9999951.json") {
 		t.Fatalf("stream requests: %q", asked)
 	}
-	res, err = e.SearchTorrentsText(ctx, "", "friends s05e08")
+	res, err = e.SearchTorrentsText(ctx, "", "friends s05e08", TierAll)
 	if err != nil || len(res.Results) != 1 || res.Results[0].Title != "Friends.S05E08.720p" {
 		t.Fatalf("episode: %+v, err %v", res, err)
 	}

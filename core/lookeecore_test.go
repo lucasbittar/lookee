@@ -59,7 +59,7 @@ func TestBridgeErrorCodes(t *testing.T) {
 		{"no tmdb key", func() error { _, err := GetTrending("movie"); return err }(), CodeNoTMDBKey},
 		{"no subtitle key", func() error { _, err := SearchSubtitles(`{"query":"x"}`); return err }(), CodeNoSubtitleKey},
 		{"bad subtitle request", func() error { _, err := SearchSubtitles(`{`); return err }(), CodeBadRequest},
-		{"no torrent sources", func() error { _, err := SearchTorrentsText("movie", "x"); return err }(), CodeNoSources},
+		{"no torrent sources", func() error { _, err := SearchTorrentsText("movie", "x", ""); return err }(), CodeNoSources},
 	}
 	for _, c := range cases {
 		if c.err == nil || !strings.HasPrefix(c.err.Error(), "lookee:"+c.code+": ") {

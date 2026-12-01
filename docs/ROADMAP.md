@@ -148,7 +148,7 @@ Implementation notes (2026-11-24):
   | Progress | `SaveProgress`, `GetContinueWatching` |
   | Subtitles | `FindSidecarSubtitles`, `SearchSubtitles`, `DownloadSubtitle`, `ShiftSubtitle` |
   | Discover | `GetTrending`, `SearchTMDB`, `SearchTorrents` |
-  | Streaming | `StartStream(magnet, cb StreamCallback)`, `StopStream`, `ClearStreamCache` |
+  | Streaming | `StartStream(magnet, fileIndex, season, episode, cb StreamCallback)`, `StopStream`, `ClearStreamCache` |
 
 - [x] JSON DTO contract test in Go (golden files) so Kotlin and Go cannot drift silently.
 - [x] Gradle project: Kotlin DSL, version catalog, `minSdk 26`, `targetSdk 34`, `app/libs/lookeecore.aar` as a file dependency.
@@ -300,6 +300,20 @@ Implementation notes (2026-11-24):
   - Search pages and Stremio add-ons are no longer secret: the phone page shows them for editing. Torznab URLs (API keys) stay hidden.
   - Pressing ▼ from the search box lands on the first result. It used to land on the card under the box (right side), and the row scrolled to it. New results get a fresh row.
   - Fixed a crash: a stream stopped right after it started could make the prefetch read a cleared file (nil pointer). Found by the new stream test.
+- **Discover, round three** (2026-12-01):
+  - **Fast sources first.** YTS and EZTV are asked apart from the rest (the `tier` of `SearchTorrents`) and listed as soon as they answer; add-ons, Torznab and search pages are added below when they do. The box log showed why it mattered: typed searches waited on an add-on that answered HTTP 504 every time, and a title page showed only an add-on's streams because EZTV had timed out.
+  - **Searches don't pile up.** Every keystroke started a full search that ran on for up to 45 s after the next one replaced it; on the box's WiFi that starved EZTV. A new search now cancels the last of its kind, and leaving a screen cancels its searches.
+  - **EZTV** keeps a show's list for 10 minutes (episodes are browsed without fetching every page again), keeps the pages it read when a later one fails, and lists a season's packs with each of its episodes.
+  - **Shows by episode.** A show's streams page lists its seasons and episodes (from TMDB) beside the streams of the selected one, with how many streams the fast sources have for each. Names are read for `S01E02`, ranges (`S01E01-E03`) and season packs (`S01`, `Season 2`); a pack plays the episode's own file. The page opens on the episode after the last one watched to the end (stored per show, migration 3).
+  - **Up next.** In the last two minutes of an episode streamed from Discover, the player offers the next aired episode; OK opens its streams. At the end it goes there by itself.
+  - **Fixed: stuck on "Ready to play".** ViewModels lived in the activity's store for the whole session, so a torrent opened a second time got its old buffering screen back, already handed to the player, and never played (the download then stopped: nothing read it). Each pushed screen now has its own store, cleared when it leaves. The same bug kept a title's first stream search forever.
+  - **Fixed: the player opening the last stream's address.** The buffering screen could hand over the previous stream's "ready" URL before its own start; it now waits for the stats of the stream it started.
+  - **Fixed: a crash** when focus entered Discover's results row while its first card wasn't composed.
+  - **Fixed: buffers stuck at 96%.** The torrent library renamed a file between `x.mkv.part` and `x.mkv` as pieces completed, and a piece hashed during a rename failed with "file already closed", through no fault of the peers. On the box that left a buffer stuck with peers and nothing downloading; the same race was the one the race detector found in the stream tests. Part files are off (`UsePartFiles: false`): the session folder is deleted at the end anyway. The stream tests run under `-race` again with no skip.
+  - **EZTV is slow, not down.** Every mirror takes about 20 s to answer a show lookup (measured from the Mac too), and the 20 s request limit cut the answer off each time. EZTV requests get 45 s, and a show's list is kept 30 minutes, so the first open of a show waits once and every episode after is instant.
+  - **A broken add-on no longer holds the others back.** Each Stremio add-on gets 15 s per search; one that answered 504 after ~25 s kept the other add-ons' results waiting.
+  - **Back from the player** lands on the episode you were on (it landed on the first row, which selected episode 1).
+  - Checked on the box (2026-12-01): a typed search's fast tier answers in about 1 s; Love Story opens on the next episode with EZTV's streams per episode; picking the same stream again goes straight to the player; seeking into the credits shows "Up next · S01E03", and OK opens that episode's streams.
 
 ## Testing with the real library
 

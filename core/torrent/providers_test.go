@@ -3,9 +3,11 @@ package torrent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -226,3 +228,64 @@ func TestStremioInstallLink(t *testing.T) {
 		}
 	}
 }
+
+// A show's season packs (episode 0) are listed with its episodes; its list is fetched once
+// while browsing episodes; and pages read before a failing one are kept.
+func TestEZTVPacksCacheAndPartialPages(t *testing.T) {
+	var hits, failFrom int
+	var mu sync.Mutex
+	page := func(n int) string {
+		var items []string
+		for i := range 100 {
+			ep := (n-1)*100 + i + 1
+			items = append(items, `{"title":"Show S01E`+itoa(ep)+`","hash":"`+strings.Repeat("0", 37)+pad3(ep)+`","seeds":1,"season":"1","episode":"`+itoa(ep)+`"}`)
+		}
+		if n == 1 {
+			items[99] = `{"title":"Show S01 Complete","hash":"` + hashB + `","seeds":9,"season":"1","episode":"0"}`
+		}
+		return `{"torrents_count":300,"torrents":[` + strings.Join(items, ",") + `]}`
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		fail := failFrom
+		mu.Unlock()
+		n := map[string]int{"1": 1, "2": 2, "3": 3}[r.URL.Query().Get("page")]
+		if fail > 0 && n >= fail {
+			http.Error(w, "down", http.StatusBadGateway)
+			return
+		}
+		w.Write([]byte(page(n)))
+	}))
+	t.Cleanup(srv.Close)
+	ctx := context.Background()
+
+	res, err := EZTV{BaseURL: srv.URL}.Search(ctx, Query{Kind: "tv", IMDbID: "tt1", Season: 1, Episode: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var titles []string
+	for _, r := range res {
+		titles = append(titles, r.Title)
+	}
+	sort.Strings(titles)
+	if strings.Join(titles, "|") != "Show S01 Complete|Show S01E2" {
+		t.Fatalf("episode 2 and the season pack, got %q", titles)
+	}
+	before := hits
+	if _, err := (EZTV{BaseURL: srv.URL}).Search(ctx, Query{Kind: "tv", IMDbID: "tt1", Season: 1, Episode: 3}); err != nil || hits != before {
+		t.Fatalf("another episode fetched again: %d requests, err %v", hits-before, err)
+	}
+
+	mu.Lock()
+	failFrom = 2
+	mu.Unlock()
+	res, err = EZTV{BaseURL: srv.URL}.Search(ctx, Query{Kind: "tv", IMDbID: "tt2", Season: 1, Episode: 5})
+	if err != nil || len(res) != 2 {
+		t.Fatalf("page 1 kept when page 2 fails: %d results, err %v", len(res), err)
+	}
+}
+
+func itoa(n int) string { return strconv.Itoa(n) }
+
+func pad3(n int) string { return fmt.Sprintf("%03d", n) }

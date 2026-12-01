@@ -22,7 +22,7 @@ func TestCancelledStartLeavesNoStream(t *testing.T) {
 	// A .torrent has its metadata already, so the start may finish despite the cancel;
 	// several tries make sure that path is taken.
 	for range 8 {
-		st, err := e.StartStream(ctx, src, -1, nil)
+		st, err := e.StartStream(ctx, src, -1, 0, 0, nil)
 		if err == nil {
 			t.Fatalf("a cancelled start succeeded: %+v", st)
 		}
@@ -45,7 +45,7 @@ func TestOverlappingStartsLeaveOneStream(t *testing.T) {
 	var wg sync.WaitGroup
 	for i, src := range srcs {
 		wg.Go(func() {
-			st, err := e.StartStream(context.Background(), src, -1, nil)
+			st, err := e.StartStream(context.Background(), src, -1, 0, 0, nil)
 			if err != nil {
 				t.Error(err)
 				return

@@ -31,6 +31,7 @@
 - **Long work.**
   - `startScan` returns at once and reports progress through its callback. It ends with exactly one `finished` or `failed` update.
   - `startStream` blocks until the torrent's file list is known, which can take up to about 90 s, and `stopStream` cancels it.
+  - Torrent searches take a `tier`: `"main"` (YTS, EZTV: fast), `"extra"` (Torznab, Stremio add-ons, search pages) or `""` for all. The UI asks both tiers at once and lists the main one first. A new search of the same kind and tier cancels the one still running, and `cancelSearches` stops them all (a screen was left): on a weak link, abandoned searches used to keep the WiFi busy for up to 45 s each.
 
 ## Surface
 
@@ -45,8 +46,9 @@ Every function returns a JSON string (or nothing) and an error whose message sta
 | Library | `getHome(limit)`, `listMedia(category, offset, limit)`, `getLibraryView(view)`, `getSeries`, `getRecentlyAdded(limit)`, `getMediaDetails(id)`, `searchMatchCandidates(id, query, kind)`, `rebindTMDB(id, kind, tmdbId)`, `searchAndRebindTMDB(id, query)`, `browseFolder(path)`, `searchLessons(query)` |
 | Progress | `saveProgress(key, titleId, positionMs, durationMs)`, `getContinueWatching(limit)` |
 | Subtitles | `findSidecarSubtitles(videoPath)`, `searchSubtitles(requestJson)`, `downloadSubtitle(fileId)`, `getSubtitleCues(path)`, `shiftSubtitle(path, offsetMs)` |
-| Discover | `getTrending(kind)`, `searchTMDB(query, kind)`, `searchTorrents(kind, tmdbId, season, episode)`, `searchTorrentsText(kind, text)` |
-| Streaming & discs | `startStream(source, fileIndex, cb)`, `getStreamStats`, `stopStream`, `clearStreamCache`, `playDisc(path, kind)`, `stopDisc` |
+| Discover | `getTrending(kind)`, `searchTMDB(query, kind)`, `searchTorrents(kind, tmdbId, season, episode, tier)`, `searchTorrentsText(kind, text, tier)`, `cancelSearches` |
+| Shows in Discover | `getShowGuide(tmdbId)` (seasons and the episode to open on), `getSeasonEpisodes(tmdbId, season)`, `rememberEpisode(tmdbId, season, episode, finished)`, `getNextEpisode(tmdbId, season, episode)` (`null` when none has aired) |
+| Streaming & discs | `startStream(source, fileIndex, season, episode, cb)` (season/episode pick that episode's file from a season pack), `getStreamStats`, `stopStream`, `clearStreamCache`, `playDisc(path, kind)`, `stopDisc` |
 
 Callbacks Kotlin implements: `ScanCallback.onProgress(json)`, `StreamCallback.onStats(json)` (about once a second), `RemoteCallback.onClosed(saved)`.
 

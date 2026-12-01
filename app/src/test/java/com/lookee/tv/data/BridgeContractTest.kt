@@ -46,6 +46,8 @@ class BridgeContractTest {
         "tmdb_results" to ListSerializer(TmdbResult.serializer()),
         "discover_items" to ListSerializer(DiscoverItem.serializer()),
         "torrent_search" to TorrentSearch.serializer(),
+        "show_guide" to ShowGuide.serializer(),
+        "season_episodes" to ListSerializer(GuideEpisode.serializer()),
         "stream_stats" to StreamStats.serializer(),
         "logs" to ListSerializer(String.serializer()),
     )

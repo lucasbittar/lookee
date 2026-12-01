@@ -38,6 +38,7 @@ const (
 	maxCatalogs        = 3 // search catalogs asked per add-on
 	maxMetasPerCatalog = 3 // matches per catalog asked for streams
 	manifestTTL        = time.Hour
+	stremioTimeout     = 15 * time.Second // per add-on, per search
 )
 
 func (p Stremio) Name() string {
@@ -58,6 +59,10 @@ func (p Stremio) base() string {
 }
 
 func (p Stremio) Search(ctx context.Context, q Query) ([]Result, error) {
+	// An add-on that's down can take ~25 s to fail (a 504 from its host), and its tier waits
+	// for it: the others' answers would sit behind it.
+	ctx, cancel := context.WithTimeout(ctx, stremioTimeout)
+	defer cancel()
 	m, mErr := p.manifest(ctx)
 	label := p.Name()
 	if m.Name != "" {
@@ -70,7 +75,12 @@ func (p Stremio) Search(ctx context.Context, q Query) ([]Result, error) {
 		return nil, nil
 	}
 
-	// Typed words: every lookup in parallel, merged; one failing doesn't sink the others.
+	return p.searchWords(ctx, q, m, mErr, label)
+}
+
+// searchWords answers typed words: every lookup in parallel, merged; one failing doesn't
+// sink the others.
+func (p Stremio) searchWords(ctx context.Context, q Query, m manifest, mErr error, label string) ([]Result, error) {
 	type job struct{ typ, id string }
 	var jobs []job
 	for _, c := range q.Candidates {

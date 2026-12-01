@@ -61,7 +61,7 @@ func TestSearchPagesOnlyInTextSearch(t *testing.T) {
 	if err := e.SetSetting(ctx, KeySearchPages, srv.URL+"/s/{query}"); err != nil {
 		t.Fatal(err)
 	}
-	res, err := e.SearchTorrentsText(ctx, "", "big buck")
+	res, err := e.SearchTorrentsText(ctx, "", "big buck", TierAll)
 	if err != nil || len(res.Results) != 1 || res.Results[0].Provider != "127.0.0.1" {
 		t.Fatalf("text search = %+v, %v", res, err)
 	}

@@ -488,17 +488,76 @@ func SearchTMDB(query, kind string) (string, error) {
 	return netCall(func(ctx context.Context, e *engine.Engine) (any, error) { return e.DiscoverSearch(ctx, query, kind) })
 }
 
-// SearchTorrents finds torrents for a TMDB title; season/episode apply to TV.
-func SearchTorrents(kind string, tmdbID int64, season, episode int) (string, error) {
-	return netCall(func(ctx context.Context, e *engine.Engine) (any, error) {
-		return e.SearchTorrents(ctx, kind, tmdbID, season, episode)
+// SearchTorrents finds torrents for a TMDB title; season/episode apply to TV. tier is "main"
+// (YTS and EZTV, fast), "extra" (every other source) or "" for all: the UI asks for both
+// tiers at once and shows the main one first. A new search of the same tier cancels the
+// last one, which a weak link can't afford to finish.
+func SearchTorrents(kind string, tmdbID int64, season, episode int, tier string) (string, error) {
+	return searchCall("title/"+tier, func(ctx context.Context, e *engine.Engine) (any, error) {
+		return e.SearchTorrents(ctx, kind, tmdbID, season, episode, tier)
 	})
 }
 
 // SearchTorrentsText searches indexers by free text (concerts and other titles TMDB lacks).
-func SearchTorrentsText(kind, text string) (string, error) {
+// tier works as in SearchTorrents; each new typed search cancels the last of its tier.
+func SearchTorrentsText(kind, text, tier string) (string, error) {
+	return searchCall("text/"+tier, func(ctx context.Context, e *engine.Engine) (any, error) {
+		return e.SearchTorrentsText(ctx, kind, text, tier)
+	})
+}
+
+var (
+	searchMu     sync.Mutex
+	searchCancel = map[string]context.CancelFunc{}
+)
+
+// CancelSearches stops every torrent search still running (a screen that asked was left).
+func CancelSearches() {
+	searchMu.Lock()
+	defer searchMu.Unlock()
+	for slot, cancel := range searchCancel {
+		cancel()
+		delete(searchCancel, slot)
+	}
+}
+
+// searchCall is netCall for searches that replace each other: it cancels the one running
+// under the same slot. Cancelling a search that already finished does nothing.
+func searchCall(slot string, fn func(context.Context, *engine.Engine) (any, error)) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), networkTimeout)
+	defer cancel()
+	searchMu.Lock()
+	if prev := searchCancel[slot]; prev != nil {
+		prev()
+	}
+	searchCancel[slot] = cancel
+	searchMu.Unlock()
+	return run(ctx, fn)
+}
+
+// GetShowGuide lists a TMDB show's seasons and the episode to open its streams on.
+func GetShowGuide(tmdbID int64) (string, error) {
+	return netCall(func(ctx context.Context, e *engine.Engine) (any, error) { return e.ShowGuide(ctx, tmdbID) })
+}
+
+// GetSeasonEpisodes lists one season of a TMDB show (a JSON array of GuideEpisode).
+func GetSeasonEpisodes(tmdbID int64, season int) (string, error) {
+	return netCall(func(ctx context.Context, e *engine.Engine) (any, error) { return e.SeasonEpisodes(ctx, tmdbID, season) })
+}
+
+// RememberEpisode records the episode of a show streamed last; finished when watched to the end.
+func RememberEpisode(tmdbID int64, season, episode int, finished bool) error {
+	_, err := call(func(ctx context.Context, e *engine.Engine) (any, error) {
+		return nil, e.RememberEpisode(ctx, tmdbID, season, episode, finished)
+	})
+	return err
+}
+
+// GetNextEpisode returns the aired episode after season/episode of a TMDB show, as a
+// GuideEpisode, or "null" when there is none yet.
+func GetNextEpisode(tmdbID int64, season, episode int) (string, error) {
 	return netCall(func(ctx context.Context, e *engine.Engine) (any, error) {
-		return e.SearchTorrentsText(ctx, kind, text)
+		return e.NextEpisode(ctx, tmdbID, season, episode)
 	})
 }
 
@@ -507,8 +566,9 @@ func SearchTorrentsText(kind, text string) (string, error) {
 // StartStream starts streaming a magnet link or .torrent path, replacing any current
 // stream, and blocks until the file is known (up to ~90 s). It returns the first stats,
 // whose "url" is the loopback address for the player. fileIndex < 0 picks the largest
-// video. StopStream called meanwhile cancels the start.
-func StartStream(source string, fileIndex int, cb StreamCallback) (string, error) {
+// video, or with season and episode (> 0) that episode's file in a season pack. StopStream
+// called meanwhile cancels the start.
+func StartStream(source string, fileIndex, season, episode int, cb StreamCallback) (string, error) {
 	e, err := get()
 	if err != nil {
 		return "", err
@@ -519,7 +579,7 @@ func StartStream(source string, fileIndex int, cb StreamCallback) (string, error
 	streamCancel = cancel
 	streamMu.Unlock()
 
-	st, err := e.StartStream(ctx, source, fileIndex, func(s torrent.Stats) {
+	st, err := e.StartStream(ctx, source, fileIndex, season, episode, func(s torrent.Stats) {
 		if cb == nil {
 			return
 		}

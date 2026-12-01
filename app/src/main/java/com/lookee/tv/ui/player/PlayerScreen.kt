@@ -10,6 +10,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,6 +24,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -73,6 +75,8 @@ import androidx.tv.material3.Text
 import com.lookee.tv.LookeeApp
 import com.lookee.tv.data.Codes
 import com.lookee.tv.data.Cue
+import com.lookee.tv.data.EpisodeAt
+import com.lookee.tv.data.GuideEpisode
 import com.lookee.tv.data.LookeeException
 import com.lookee.tv.data.SubtitleRequest
 import com.lookee.tv.data.SubtitleResult
@@ -80,6 +84,7 @@ import com.lookee.tv.data.VideoFrames
 import com.lookee.tv.ui.components.LookeeButton
 import com.lookee.tv.ui.components.clock
 import com.lookee.tv.ui.navigation.LocalNavigator
+import com.lookee.tv.ui.navigation.Route
 import com.lookee.tv.ui.navigation.ToastKind
 import com.lookee.tv.ui.player.engine.Choice
 import com.lookee.tv.ui.player.engine.EngineState
@@ -113,6 +118,10 @@ private fun subtitleProblem(e: LookeeException): SearchState.Failed = when (e.co
 }
 private const val GRAB_EVERY_MS = 20_000L
 private const val SEEK_MS = 10_000L
+
+/** An episode streamed from Discover offers the next one in its last minutes (after the story, in the credits). */
+private const val UP_NEXT_MS = 120_000L
+private const val UP_NEXT_FRACTION = 0.85
 
 private enum class Panel { Subtitles, Search, Audio }
 
@@ -323,12 +332,42 @@ fun PlayerScreen(item: PlayItem) {
         start(old.item, old.source, vlc = true, startMs = at)
     }
 
-    // The end of an item: the next in the queue, or back out.
+    // ---- Up next: the episode after one streamed from Discover ----
+    // Near the end the episode counts as watched (the show reopens on the next one) and the
+    // next aired episode is looked up; choosing it opens its streams, best first.
+    var upNext by remember(current) { mutableStateOf<GuideEpisode?>(null) }
+    var upNextAsked by remember(current) { mutableStateOf(false) }
+    val episodeStream = current.stream && current.show != null && current.season > 0 && current.episode > 0
+    val nearEnd = episodeStream && ui.durationMs > 0 &&
+        ui.positionMs >= ui.durationMs - UP_NEXT_MS && ui.positionMs >= ui.durationMs * UP_NEXT_FRACTION
+    suspend fun askUpNext(): GuideEpisode? {
+        val it = current
+        if (!upNextAsked) {
+            upNextAsked = true
+            runCatching { app.core.rememberEpisode(it.tmdbId, it.season, it.episode, finished = true) }
+            upNext = runCatching { app.core.nextEpisode(it.tmdbId, it.season, it.episode) }.getOrNull()
+        }
+        return upNext
+    }
+    LaunchedEffect(nearEnd) { if (nearEnd) askUpNext() }
+    fun goUpNext(next: GuideEpisode) {
+        val show = current.show ?: return
+        save(finished = true)
+        nav.replace(Route.Sources(show, EpisodeAt(next.season, next.episode)))
+    }
+    val upNextShown = nearEnd && upNext != null
+
+    // The end of an item: the next in the queue, the next episode's streams, or back out.
     LaunchedEffect(ui.ended) {
         if (!ui.ended) return@LaunchedEffect
         save(finished = true)
         val next = current.next
-        if (next != null) current = next.copy(startMs = 0) else nav.pop()
+        if (next != null) {
+            current = next.copy(startMs = 0)
+            return@LaunchedEffect
+        }
+        val episode = if (episodeStream) askUpNext() else null
+        if (episode != null) goUpNext(episode) else nav.pop()
     }
 
     // Each session's engine is released when it's replaced or the screen closes.
@@ -498,7 +537,16 @@ fun PlayerScreen(item: PlayItem) {
                 when (e.key) {
                     Key.DirectionLeft -> { if (down) { eng.seekBy(-SEEK_MS); show(OsdFocus.Bar) }; true }
                     Key.DirectionRight -> { if (down) { eng.seekBy(SEEK_MS); show(OsdFocus.Bar) }; true }
-                    Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> { if (down) { eng.togglePlay(); show(OsdFocus.Play) }; true }
+                    Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> {
+                        val next = upNext
+                        when {
+                            !down -> {}
+                            // In the credits with the next episode offered: OK takes it (the card says so).
+                            upNextShown && next != null -> goUpNext(next)
+                            else -> { eng.togglePlay(); show(OsdFocus.Play) }
+                        }
+                        true
+                    }
                     Key.DirectionUp, Key.DirectionDown -> { if (down) show(OsdFocus.Play); true }
                     else -> false
                 }
@@ -559,9 +607,18 @@ fun PlayerScreen(item: PlayItem) {
                                 current = next.copy(startMs = 0)
                             }
                         }
+                        val following = upNext
+                        if (current.next == null && upNextShown && following != null) {
+                            PillButton("Next: " + episodeCode(following), Glyph.Next, trailingIcon = true) { goUpNext(following) }
+                        }
                     }
                 }
             }
+        }
+
+        val following = upNext
+        if (upNextShown && following != null && !showControls && panel == null && error == null) {
+            UpNextCard(following, Modifier.align(Alignment.BottomEnd).padding(end = 48.dp, bottom = 40.dp))
         }
 
         error?.let { message -> ErrorPanel(message, onBack = { nav.pop() }, Modifier.align(Alignment.Center)) }
@@ -895,5 +952,31 @@ private fun ErrorPanel(message: String, onBack: () -> Unit, modifier: Modifier) 
         Text("The details are in Settings → Diagnostics.", style = MaterialTheme.typography.bodySmall, color = LookeeColors.Muted)
         Spacer(Modifier.height(6.dp))
         LookeeButton("Back", onClick = onBack, modifier = Modifier.focusRequester(focus))
+    }
+}
+
+private fun episodeCode(ep: GuideEpisode): String = "S%02dE%02d".format(ep.season, ep.episode)
+
+/** Shown in the last minutes of a streamed episode, with the controls hidden. */
+@Composable
+private fun UpNextCard(next: GuideEpisode, modifier: Modifier = Modifier) {
+    Column(
+        modifier
+            .width(340.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Ink.copy(alpha = 0.88f))
+            .border(1.dp, LookeeColors.Line, RoundedCornerShape(14.dp))
+            .padding(horizontal = 18.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text("UP NEXT", style = MaterialTheme.typography.labelSmall, color = LookeeColors.Accent)
+        Text(
+            episodeCode(next) + next.name.takeIf { it.isNotEmpty() }?.let { " · $it" }.orEmpty(),
+            style = MaterialTheme.typography.titleMedium,
+            color = LookeeColors.Text,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text("Press OK to choose a stream", style = MaterialTheme.typography.bodySmall, color = LookeeColors.Muted)
     }
 }

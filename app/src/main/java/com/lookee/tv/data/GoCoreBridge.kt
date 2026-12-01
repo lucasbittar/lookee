@@ -24,6 +24,15 @@ import kotlinx.serialization.json.Json
  */
 class LookeeException(val code: String?, message: String, cause: Throwable? = null) : Exception(message, cause)
 
+/** Torrent source tiers (the core's TierMain/TierExtra). */
+object Tier {
+    const val ALL = ""
+    /** YTS and EZTV: fast, asked first. */
+    const val MAIN = "main"
+    /** Torznab, Stremio add-ons, search pages: slower, added as they answer. */
+    const val EXTRA = "extra"
+}
+
 object Codes {
     const val NOT_INITIALIZED = "not_initialized"
     const val NOT_FOUND = "not_found"
@@ -178,20 +187,41 @@ class GoCoreBridge(
 
     suspend fun searchTmdb(query: String, kind: String = ""): List<DiscoverItem> = get { Lookeecore.searchTMDB(query, kind) }
 
-    suspend fun searchTorrents(kind: String, tmdbId: Long, season: Int = 0, episode: Int = 0): TorrentSearch =
-        get { Lookeecore.searchTorrents(kind, tmdbId, season.toLong(), episode.toLong()) }
+    /**
+     * Torrents for a TMDB title from one tier of sources: [Tier.MAIN] (YTS, EZTV: fast) or
+     * [Tier.EXTRA] (everything else). Ask both at once and show the main tier first.
+     */
+    suspend fun searchTorrents(kind: String, tmdbId: Long, season: Int = 0, episode: Int = 0, tier: String = Tier.ALL): TorrentSearch =
+        get { Lookeecore.searchTorrents(kind, tmdbId, season.toLong(), episode.toLong(), tier) }
 
-    suspend fun searchTorrentsText(kind: String, text: String): TorrentSearch =
-        get { Lookeecore.searchTorrentsText(kind, text) }
+    /** Torrents for typed words from one tier; a new search of a tier cancels its last one. */
+    suspend fun searchTorrentsText(kind: String, text: String, tier: String = Tier.ALL): TorrentSearch =
+        get { Lookeecore.searchTorrentsText(kind, text, tier) }
+
+    /** Stops the torrent searches still running, for a screen that was left. */
+    fun cancelSearches() = Lookeecore.cancelSearches()
+
+    suspend fun showGuide(tmdbId: Long): ShowGuide = get { Lookeecore.getShowGuide(tmdbId) }
+
+    suspend fun seasonEpisodes(tmdbId: Long, season: Int): List<GuideEpisode> =
+        get { Lookeecore.getSeasonEpisodes(tmdbId, season.toLong()) }
+
+    suspend fun rememberEpisode(tmdbId: Long, season: Int, episode: Int, finished: Boolean) =
+        call { Lookeecore.rememberEpisode(tmdbId, season.toLong(), episode.toLong(), finished) }
+
+    /** The aired episode after this one, or null. */
+    suspend fun nextEpisode(tmdbId: Long, season: Int, episode: Int): GuideEpisode? =
+        get { Lookeecore.getNextEpisode(tmdbId, season.toLong(), episode.toLong()) }
 
     // ---- streaming ----
 
     /** Starts a stream and returns once its file is known; follow [streamStats] for buffering. */
-    suspend fun startStream(source: String, fileIndex: Int = -1): StreamStats {
+    /** [season]/[episode] pick that episode's file out of a season pack (0 = the largest video). */
+    suspend fun startStream(source: String, fileIndex: Int = -1, season: Int = 0, episode: Int = 0): StreamStats {
         // Never show the previous stream's stats (its "ready" would hand its URL to the player).
         _streamStats.value = StreamStats(state = "metadata")
         val stats = get<StreamStats> {
-            Lookeecore.startStream(source, fileIndex.toLong(), object : StreamCallback {
+            Lookeecore.startStream(source, fileIndex.toLong(), season.toLong(), episode.toLong(), object : StreamCallback {
                 override fun onStats(json: String) {
                     _streamStats.value = decode(json)
                 }

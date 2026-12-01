@@ -59,6 +59,8 @@ import androidx.tv.material3.Text
 import com.lookee.tv.LookeeApp
 import com.lookee.tv.data.Codes
 import com.lookee.tv.data.DiscoverItem
+import com.lookee.tv.data.EpisodeAt
+import com.lookee.tv.data.Tier
 import com.lookee.tv.data.GoCoreBridge
 import com.lookee.tv.data.LookeeException
 import com.lookee.tv.data.StreamStats
@@ -104,9 +106,12 @@ data class DiscoverState(
     val shows: List<DiscoverItem> = emptyList(),
     val query: String = "",
     val results: List<DiscoverItem>? = null,
-    /** Torrents for the typed words, from every source including search pages (null: none). */
+    /** Torrents for the typed words: YTS/EZTV first, then the other sources' (null: none). */
     val torrents: List<TorrentResult>? = null,
+    /** The fast sources haven't answered yet: nothing to list. */
     val torrentsLoading: Boolean = false,
+    /** The other sources are still being asked; what they find is added below. */
+    val moreLoading: Boolean = false,
     val needsKey: Boolean = false,
     val error: String? = null,
 )
@@ -134,27 +139,52 @@ class DiscoverViewModel(private val core: GoCoreBridge) : ViewModel() {
         _state.value = _state.value.copy(query = q)
         searchJob?.cancel()
         if (q.trim().length < 2) {
-            _state.value = _state.value.copy(results = null, torrents = null, torrentsLoading = false)
+            _state.value = _state.value.copy(results = null, torrents = null, torrentsLoading = false, moreLoading = false)
             return
         }
         searchJob = viewModelScope.launch {
             delay(450) // wait for the user to stop typing
-            _state.value = _state.value.copy(torrentsLoading = true)
-            // Titles (TMDB) and torrents for the words themselves, side by side: the second
-            // finds what TMDB doesn't list, through the sources that answer free text.
-            val torrents = async {
-                runCatching { core.searchTorrentsText("", q.trim()).results }
-                    .getOrElse { e -> if (e is LookeeException && e.code == Codes.NO_TORRENT_SOURCES) null else emptyList() }
+            val words = q.trim()
+            _state.value = _state.value.copy(torrents = null, torrentsLoading = true, moreLoading = true)
+            // Titles (TMDB) and torrents for the words themselves, side by side: the torrents
+            // find what TMDB doesn't list. YTS and EZTV answer in a moment and are listed as
+            // soon as they do; the slower sources (add-ons, search pages) are added when they
+            // answer, never holding the list back.
+            val main = async { torrentsFor(words, Tier.MAIN) }
+            val more = async { torrentsFor(words, Tier.EXTRA) }
+            launch {
+                _state.value = try {
+                    _state.value.copy(results = core.searchTmdb(words))
+                } catch (e: Exception) {
+                    _state.value.copy(error = e.message)
+                }
             }
-            _state.value = try {
-                _state.value.copy(results = core.searchTmdb(q))
-            } catch (e: Exception) {
-                _state.value.copy(error = e.message)
+            val first = main.await()
+            _state.value = _state.value.copy(torrents = first?.take(MAX_MAIN_TORRENTS), torrentsLoading = false)
+            val extra = more.await()
+            val listed = _state.value.torrents
+            val merged = when {
+                listed == null && extra == null -> null
+                else -> mergeTorrents(listed.orEmpty(), extra.orEmpty().take(MAX_MORE_TORRENTS))
             }
-            val found = torrents.await()
-            _state.value = _state.value.copy(torrents = found?.take(MAX_TEXT_TORRENTS), torrentsLoading = false)
+            _state.value = _state.value.copy(torrents = merged, moreLoading = false)
         }
     }
+
+    /** One tier's torrents; null when no sources are set up at all, empty on failure. */
+    private suspend fun torrentsFor(words: String, tier: String): List<TorrentResult>? =
+        runCatching { core.searchTorrentsText("", words, tier).results }
+            .getOrElse { e -> if (e is LookeeException && e.code == Codes.NO_TORRENT_SOURCES) null else emptyList() }
+
+    override fun onCleared() {
+        core.cancelSearches()
+    }
+}
+
+/** [first] in its order, then those of [more] not already listed (by info hash). */
+internal fun mergeTorrents(first: List<TorrentResult>, more: List<TorrentResult>): List<TorrentResult> {
+    val seen = first.mapTo(HashSet()) { it.infoHash }
+    return first + more.filter { seen.add(it.infoHash) }
 }
 
 @OptIn(ExperimentalComposeUiApi::class)
@@ -190,7 +220,7 @@ fun DiscoverScreen() {
                 item { DiscoverRow(if (results.isEmpty()) "No titles for “${state.query}”" else "Results", results, open) }
                 val torrents = state.torrents
                 when {
-                    state.torrentsLoading -> item {
+                    state.torrentsLoading && torrents.isNullOrEmpty() -> item {
                         Column(Modifier.padding(horizontal = ScreenInset)) {
                             RowTitle("Torrents", inset = 0.dp)
                             Text("Searching your sources for “${state.query.trim()}”…", style = MaterialTheme.typography.bodyMedium, color = LookeeColors.Muted)
@@ -198,10 +228,16 @@ fun DiscoverScreen() {
                     }
                     torrents != null -> item {
                         Column(Modifier.padding(horizontal = ScreenInset), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            RowTitle(if (torrents.isEmpty()) "No torrents for “${state.query.trim()}”" else "Torrents", inset = 0.dp)
+                            val title = when {
+                                torrents.isNotEmpty() -> "Torrents"
+                                state.moreLoading -> "Torrents"
+                                else -> "No torrents for “${state.query.trim()}”"
+                            }
+                            RowTitle(title, inset = 0.dp)
                             torrents.forEachIndexed { i, r ->
                                 StreamRow(r, best = i == 0, modifier = Modifier) { nav.push(Route.Buffering(r.title, r)) }
                             }
+                            if (state.moreLoading) MoreSourcesNote(found = torrents.isNotEmpty())
                         }
                     }
                 }
@@ -225,8 +261,17 @@ private fun DiscoverRow(title: String, items: List<DiscoverItem>, open: (Discove
         // to the start, with nothing remembered from the last search.
         key(items) {
             val first = remember { FocusRequester() }
-            LazyRow(Modifier.focusRestorer { first }, horizontalArrangement = Arrangement.spacedBy(16.dp), contentPadding = RowPadding) {
+            // The first card may not be composed (scrolled away, or the row is still empty):
+            // asking an unattached requester for focus crashes, so fall back to the default.
+            var firstAttached by remember { mutableStateOf(false) }
+            LazyRow(Modifier.focusRestorer { if (firstAttached) first else FocusRequester.Default }, horizontalArrangement = Arrangement.spacedBy(16.dp), contentPadding = RowPadding) {
                 itemsIndexed(items, key = { _, it -> "${it.kind}/${it.id}" }) { i, item ->
+                if (i == 0) {
+                    DisposableEffect(Unit) {
+                        firstAttached = true
+                        onDispose { firstAttached = false }
+                    }
+                }
                 PosterCard(
                     modifier = if (i == 0) Modifier.focusRequester(first) else Modifier,
                     title = item.title,
@@ -247,12 +292,27 @@ private fun DiscoverRow(title: String, items: List<DiscoverItem>, open: (Discove
     }
 }
 
-/** Torrents listed under a typed search: the best seeded first. */
-private const val MAX_TEXT_TORRENTS = 15
+/** Torrents listed under a typed search: the fast sources' best, then the others'. */
+private const val MAX_MAIN_TORRENTS = 12
+private const val MAX_MORE_TORRENTS = 8
 
 // ---- pick a stream ----
 
-data class SourcesState(val loading: Boolean = true, val search: TorrentSearch? = null, val noSources: Boolean = false, val error: String? = null)
+/**
+ * A title's streams. [main] (YTS, EZTV) arrive first and lead the list; [more] (add-ons,
+ * Torznab) are added below as they answer.
+ */
+data class SourcesState(
+    val loading: Boolean = true,
+    val main: List<TorrentResult> = emptyList(),
+    val more: List<TorrentResult> = emptyList(),
+    val moreLoading: Boolean = true,
+    val warnings: List<String> = emptyList(),
+    val noSources: Boolean = false,
+    val error: String? = null,
+) {
+    val results: List<TorrentResult> get() = mergeTorrents(main, more)
+}
 
 class SourcesViewModel(private val item: DiscoverItem, private val core: GoCoreBridge) : ViewModel() {
     private val _state = MutableStateFlow(SourcesState())
@@ -260,23 +320,45 @@ class SourcesViewModel(private val item: DiscoverItem, private val core: GoCoreB
 
     init {
         viewModelScope.launch {
-            _state.value = try {
-                SourcesState(loading = false, search = core.searchTorrents(item.kind, item.id))
-            } catch (e: LookeeException) {
-                SourcesState(loading = false, noSources = e.code == Codes.NO_TORRENT_SOURCES, error = e.message)
-            }
+            val more = async { tier(Tier.EXTRA) }
+            val main = tier(Tier.MAIN)
+            _state.value = _state.value.copy(loading = false, main = main.results, warnings = main.warnings, noSources = main.noSources, error = main.error)
+            val extra = more.await()
+            _state.value = _state.value.copy(
+                more = extra.results,
+                moreLoading = false,
+                warnings = _state.value.warnings + extra.warnings,
+                error = _state.value.error?.takeIf { _state.value.main.isEmpty() && extra.results.isEmpty() },
+            )
         }
+    }
+
+    private class TierAnswer(val results: List<TorrentResult> = emptyList(), val warnings: List<String> = emptyList(), val noSources: Boolean = false, val error: String? = null)
+
+    private suspend fun tier(tier: String): TierAnswer = try {
+        val r = core.searchTorrents(item.kind, item.id, tier = tier)
+        TierAnswer(r.results, r.warnings)
+    } catch (e: LookeeException) {
+        TierAnswer(noSources = e.code == Codes.NO_TORRENT_SOURCES, error = e.message.takeIf { e.code != Codes.NO_TORRENT_SOURCES && e.code != Codes.CANCELLED })
+    }
+
+    override fun onCleared() {
+        core.cancelSearches()
     }
 }
 
 @Composable
-fun SourcesScreen(item: DiscoverItem) {
+fun SourcesScreen(item: DiscoverItem, at: EpisodeAt? = null) {
+    if (item.kind == "tv") {
+        ShowSourcesScreen(item, at)
+        return
+    }
     val app = LookeeApp.from(LocalContext.current)
     val vm = viewModel(key = "sources-${item.kind}-${item.id}") { SourcesViewModel(item, app.core) }
     val state by vm.state.collectAsStateWithLifecycle()
     val nav = LocalNavigator.current
     val first = remember { FocusRequester() }
-    val results = state.search?.results.orEmpty()
+    val results = state.results
     LaunchedEffect(results.isNotEmpty()) { if (results.isNotEmpty()) runCatching { first.requestFocus() } }
 
     Box(Modifier.fillMaxSize()) {
@@ -292,41 +374,78 @@ fun SourcesScreen(item: DiscoverItem) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.Bottom) {
                     Text("Choose a stream", style = MaterialTheme.typography.headlineLarge, color = LookeeColors.Text)
-                    Text("Best first: quality, then seeders", style = MaterialTheme.typography.bodySmall, color = LookeeColors.Muted)
+                    Text("YTS and EZTV first · most seeded first", style = MaterialTheme.typography.bodySmall, color = LookeeColors.Muted)
                 }
-                when {
-                    state.loading -> Text("Searching your sources…", style = MaterialTheme.typography.bodyMedium, color = LookeeColors.Muted)
-                    state.noSources -> Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Alert("No torrent sources yet. Add them from your phone (Settings) or your private defaults file.", tone = com.lookee.tv.ui.components.Tone.Accent)
-                        LookeeButton("Open Settings", onClick = { nav.goToTab(Destination.Settings) })
-                    }
-                    state.error != null -> Alert(state.error!!)
-                    results.isEmpty() -> Alert("No streams found for this title.", tone = com.lookee.tv.ui.components.Tone.Muted)
-                }
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 40.dp)) {
-                    items(results.size) { i ->
-                        val r = results[i]
-                        StreamRow(r, best = i == 0, modifier = if (i == 0) Modifier.focusRequester(first) else Modifier) {
-                            nav.push(Route.Buffering(item.title, r, item.id, item.kind))
-                        }
-                    }
-                    val warnings = state.search?.warnings.orEmpty()
-                    item {
-                        Row(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text("Plays while it downloads · deleted when you stop", style = MaterialTheme.typography.bodySmall, color = LookeeColors.Muted, modifier = Modifier.clip(RoundedCornerShape(50)).background(LookeeColors.Surface).padding(horizontal = 12.dp, vertical = 5.dp))
-                            if (warnings.isNotEmpty()) {
-                                Text("${warnings.size} source${if (warnings.size == 1) "" else "s"} didn't answer", style = MaterialTheme.typography.bodySmall, color = LookeeColors.Accent, modifier = Modifier.clip(RoundedCornerShape(50)).background(LookeeColors.AccentSoft).padding(horizontal = 12.dp, vertical = 5.dp))
-                            }
-                        }
-                    }
+                StreamList(
+                    results = results,
+                    loading = state.loading,
+                    moreLoading = state.moreLoading,
+                    noSources = state.noSources,
+                    error = state.error,
+                    warnings = state.warnings,
+                    emptyText = "No streams found for this title.",
+                    first = first,
+                ) { r -> nav.push(Route.Buffering(item.title, r, item.id, item.kind)) }
+            }
+        }
+    }
+}
+
+/** The streams column shared by films and episodes: status, rows (best first), and a footer. */
+@Composable
+internal fun StreamList(
+    results: List<TorrentResult>,
+    loading: Boolean,
+    moreLoading: Boolean,
+    noSources: Boolean,
+    error: String?,
+    warnings: List<String>,
+    emptyText: String,
+    first: FocusRequester,
+    onPick: (TorrentResult) -> Unit,
+) {
+    val nav = LocalNavigator.current
+    when {
+        loading && results.isEmpty() -> Text("Searching your sources…", style = MaterialTheme.typography.bodyMedium, color = LookeeColors.Muted)
+        noSources -> Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Alert("No torrent sources yet. Add them from your phone (Settings) or your private defaults file.", tone = com.lookee.tv.ui.components.Tone.Accent)
+            LookeeButton("Open Settings", onClick = { nav.goToTab(Destination.Settings) })
+        }
+        error != null && results.isEmpty() && !moreLoading -> Alert(error)
+        results.isEmpty() && !moreLoading -> Alert(emptyText, tone = com.lookee.tv.ui.components.Tone.Muted)
+    }
+    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 40.dp)) {
+        items(results.size, key = { results[it].infoHash }) { i ->
+            val r = results[i]
+            StreamRow(r, best = i == 0, modifier = if (i == 0) Modifier.focusRequester(first) else Modifier) { onPick(r) }
+        }
+        if (moreLoading && !loading) item { MoreSourcesNote(found = results.isNotEmpty()) }
+        item {
+            Row(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Plays while it downloads · deleted when you stop", style = MaterialTheme.typography.bodySmall, color = LookeeColors.Muted, modifier = Modifier.clip(RoundedCornerShape(50)).background(LookeeColors.Surface).padding(horizontal = 12.dp, vertical = 5.dp))
+                if (warnings.isNotEmpty() && !moreLoading) {
+                    Text("${warnings.size} source${if (warnings.size == 1) "" else "s"} didn't answer", style = MaterialTheme.typography.bodySmall, color = LookeeColors.Accent, modifier = Modifier.clip(RoundedCornerShape(50)).background(LookeeColors.AccentSoft).padding(horizontal = 12.dp, vertical = 5.dp))
                 }
             }
         }
     }
 }
 
+/** Under a list while the slower sources are still being asked. */
 @Composable
-private fun StreamRow(r: TorrentResult, best: Boolean, modifier: Modifier, onClick: () -> Unit) {
+internal fun MoreSourcesNote(found: Boolean) {
+    Row(Modifier.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Box(Modifier.size(8.dp).clip(RoundedCornerShape(50)).background(violet))
+        Text(
+            if (found) "Asking your other sources too…" else "Nothing from YTS or EZTV. Asking your other sources…",
+            style = MaterialTheme.typography.bodySmall,
+            color = LookeeColors.Muted,
+        )
+    }
+}
+
+@Composable
+internal fun StreamRow(r: TorrentResult, best: Boolean, modifier: Modifier, onClick: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
     MediaSurface(onClick = onClick, modifier = modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }, focusedScale = 1.02f) {
         Row(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -339,7 +458,7 @@ private fun StreamRow(r: TorrentResult, best: Boolean, modifier: Modifier, onCli
             )
             Column(Modifier.weight(1f)) {
                 MarqueeText(r.title, MaterialTheme.typography.titleSmall, LookeeColors.Text, active = focused)
-                Text(listOfNotNull(if (best) "Best match" else null, r.provider).joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = LookeeColors.Muted)
+                Text(listOfNotNull(if (best) "Best match" else null, if (r.isPack) "Season pack" else null, r.provider).joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = LookeeColors.Muted)
             }
             Text(bytes(r.size), fontFamily = JetBrainsMono, fontSize = 13.sp, color = Color(0xFFC9CED6))
             SignalBars(r.seeders)
@@ -368,9 +487,10 @@ private fun SignalBars(seeders: Int) {
 
 private const val NO_PEERS_HINT_S = 40
 
-data class BufferingState(val starting: Boolean = true, val error: String? = null)
+/** [url] is this stream's own address, once started: only its stats may hand it to the player. */
+data class BufferingState(val starting: Boolean = true, val error: String? = null, val url: String = "")
 
-class BufferingViewModel(private val result: TorrentResult, private val core: GoCoreBridge) : ViewModel() {
+class BufferingViewModel(private val result: TorrentResult, private val season: Int, private val episode: Int, private val core: GoCoreBridge) : ViewModel() {
     private val _state = MutableStateFlow(BufferingState())
     val state: StateFlow<BufferingState> = _state
     val stats: StateFlow<StreamStats> = core.streamStats
@@ -380,8 +500,9 @@ class BufferingViewModel(private val result: TorrentResult, private val core: Go
         _state.value = BufferingState()
         viewModelScope.launch {
             _state.value = try {
-                core.startStream(result.magnet, result.fileIndex)
-                BufferingState(starting = false)
+                // An episode out of a season pack: the core picks that episode's file.
+                val st = core.startStream(result.magnet, result.fileIndex, season, episode)
+                BufferingState(starting = false, url = st.url)
             } catch (e: LookeeException) {
                 BufferingState(starting = false, error = if (e.code == Codes.CANCELLED) null else e.message)
             }
@@ -409,9 +530,11 @@ class BufferingViewModel(private val result: TorrentResult, private val core: Go
 }
 
 @Composable
-fun BufferingScreen(title: String, result: TorrentResult, tmdbId: Long = 0, kind: String = "") {
+fun BufferingScreen(route: Route.Buffering) {
+    val title = route.title
+    val result = route.result
     val app = LookeeApp.from(LocalContext.current)
-    val vm = viewModel(key = "buffering-${result.infoHash}") { BufferingViewModel(result, app.core) }
+    val vm = viewModel(key = "buffering-${result.infoHash}") { BufferingViewModel(result, route.season, route.episode, app.core) }
     val state by vm.state.collectAsStateWithLifecycle()
     val stats by vm.stats.collectAsStateWithLifecycle()
     val nav = LocalNavigator.current
@@ -420,20 +543,25 @@ fun BufferingScreen(title: String, result: TorrentResult, tmdbId: Long = 0, kind
         vm.start()
         runCatching { cancel.requestFocus() }
     }
-    // Enough is buffered: the player takes over (and with it, stopping the stream).
-    LaunchedEffect(stats.state, stats.url) {
-        if (stats.state == "ready" && stats.url.isNotEmpty() && !vm.handedOff) {
+    // Enough is buffered: the player takes over (and with it, stopping the stream). The stats
+    // must be this stream's: the last stream's "ready" is still there when the screen opens,
+    // and handing over its address played nothing (the player kept dialling a closed port).
+    LaunchedEffect(stats.state, stats.url, state.url) {
+        if (stats.state == "ready" && state.url.isNotEmpty() && stats.url == state.url && !vm.handedOff) {
             vm.handOff()
             nav.replace(
                 Route.Player(
                     PlayItem(
                         path = stats.url,
-                        title = title,
-                        subtitle = stats.fileName.ifEmpty { stats.name },
+                        title = if (route.episode > 0) route.episodeName.ifEmpty { "Episode ${route.episode}" } else title,
+                        subtitle = if (route.episode > 0) "$title · Season ${route.season} · Episode ${route.episode}" else stats.fileName.ifEmpty { stats.name },
                         stream = true,
-                        tmdbId = tmdbId,
-                        kind = kind,
+                        tmdbId = route.tmdbId,
+                        kind = route.kind,
                         streamFile = stats.fileName,
+                        season = route.season,
+                        episode = route.episode,
+                        show = route.show,
                     ),
                 ),
             )

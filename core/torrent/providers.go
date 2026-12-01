@@ -42,6 +42,10 @@ type Result struct {
 	InfoHash  string `json:"infoHash"`
 	Magnet    string `json:"magnet"`
 	FileIndex int    `json:"fileIndex"` // -1 = let the streamer pick the largest video
+	// Read from the name: an episode's numbers, or a season pack's season alone (0 = unknown).
+	Season     int `json:"season,omitempty"`
+	Episode    int `json:"episode,omitempty"`
+	EpisodeEnd int `json:"episodeEnd,omitempty"` // the last of a range ("S01E01-E03")
 }
 
 // Provider searches one indexer.
@@ -161,6 +165,10 @@ func Search(ctx context.Context, providers []Provider, q Query) ([]Result, error
 
 var httpClient = &http.Client{Timeout: 20 * time.Second}
 
+// slowClient is for EZTV's show lookups: its API takes about 20 s to answer one, on every
+// mirror (measured 2026-12-01), so the usual limit cut each answer off just as it came.
+var slowClient = &http.Client{Timeout: 45 * time.Second}
+
 func getBody(ctx context.Context, u string) ([]byte, error) { return getBodyAs(ctx, u, "lookee/0.1") }
 
 // StatusError is a response other than 200 OK.
@@ -171,7 +179,11 @@ func (e StatusError) Error() string { return fmt.Sprintf("HTTP %d", e.Code) }
 // getBodyAs fetches u. A request that fails on the network (not with an HTTP status) is
 // tried once more after a moment: on the Mi Box's WiFi, single requests drop.
 func getBodyAs(ctx context.Context, u, agent string) ([]byte, error) {
-	body, err := getOnce(ctx, u, agent)
+	return getWith(ctx, httpClient, u, agent)
+}
+
+func getWith(ctx context.Context, client *http.Client, u, agent string) ([]byte, error) {
+	body, err := getOnce(ctx, client, u, agent)
 	var status StatusError
 	if err == nil || errors.As(err, &status) || ctx.Err() != nil {
 		return body, err
@@ -181,18 +193,18 @@ func getBodyAs(ctx context.Context, u, agent string) ([]byte, error) {
 		return nil, err
 	case <-time.After(retryPause):
 	}
-	return getOnce(ctx, u, agent)
+	return getOnce(ctx, client, u, agent)
 }
 
 var retryPause = time.Second
 
-func getOnce(ctx context.Context, u, agent string) ([]byte, error) {
+func getOnce(ctx context.Context, client *http.Client, u, agent string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", agent)
-	resp, err := httpClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -273,48 +285,97 @@ func (p EZTV) Search(ctx context.Context, q Query) ([]Result, error) {
 	if q.Kind != "tv" || q.IMDbID == "" {
 		return nil, nil
 	}
-	id := strings.TrimPrefix(strings.ToLower(q.IMDbID), "tt")
+	all, err := p.show(ctx, strings.TrimPrefix(strings.ToLower(q.IMDbID), "tt"))
 	var out []Result
-	for page := 1; page <= 5; page++ {
-		body, err := getBody(ctx, join(p.BaseURL, "/api/get-torrents?"+url.Values{"imdb_id": {id}, "limit": {"100"}, "page": {strconv.Itoa(page)}}.Encode()))
+	for _, t := range all {
+		// The asked season's packs (episode 0) come along with its episode: they hold it too.
+		if (q.Season > 0 && t.season != q.Season) || (q.Episode > 0 && t.episode != q.Episode && t.episode != 0) {
+			continue
+		}
+		out = append(out, t.Result)
+	}
+	return out, err
+}
+
+// eztvTorrent is a show's torrent with EZTV's own season and episode numbers.
+type eztvTorrent struct {
+	Result
+	season, episode int
+}
+
+// eztvPages bounds a show's list: 5 pages of 100, newest first.
+const eztvPages = 5
+
+// eztvTTL keeps a show's list while its episodes are browsed: each episode would otherwise
+// fetch every page again.
+const eztvTTL = 30 * time.Minute
+
+var eztvShows sync.Map // base URL + " " + IMDb number → cachedShow
+
+type cachedShow struct {
+	torrents []eztvTorrent
+	at       time.Time
+}
+
+// show is every torrent EZTV has for a show. When a later page fails, the pages already read
+// are returned with the error (and not cached), so a slow link still shows something.
+func (p EZTV) show(ctx context.Context, id string) ([]eztvTorrent, error) {
+	key := p.BaseURL + " " + id
+	if c, ok := eztvShows.Load(key); ok && time.Since(c.(cachedShow).at) < eztvTTL {
+		return c.(cachedShow).torrents, nil
+	}
+	var out []eztvTorrent
+	for page := 1; page <= eztvPages; page++ {
+		got, count, err := p.page(ctx, id, page)
 		if err != nil {
+			if len(out) > 0 && ctx.Err() == nil {
+				return out, nil // partial, uncached: better than nothing
+			}
 			return out, err
 		}
-		var resp struct {
-			Count    int `json:"torrents_count"`
-			Torrents []struct {
-				Title   string `json:"title"`
-				Hash    string `json:"hash"`
-				Magnet  string `json:"magnet_url"`
-				Seeds   int    `json:"seeds"`
-				Peers   int    `json:"peers"`
-				Size    string `json:"size_bytes"`
-				Season  string `json:"season"`
-				Episode string `json:"episode"`
-			} `json:"torrents"`
-		}
-		if err := json.Unmarshal(body, &resp); err != nil {
-			return out, err
-		}
-		for _, t := range resp.Torrents {
-			s, _ := strconv.Atoi(t.Season)
-			e, _ := strconv.Atoi(t.Episode)
-			if (q.Season > 0 && s != q.Season) || (q.Episode > 0 && e != q.Episode) {
-				continue
-			}
-			size, _ := strconv.ParseInt(t.Size, 10, 64)
-			magnet := t.Magnet
-			if magnet == "" {
-				magnet = MagnetFromHash(t.Hash, t.Title)
-			}
-			out = append(out, Result{Provider: "eztv", Title: t.Title, Size: size, Seeders: t.Seeds, Peers: t.Peers,
-				InfoHash: t.Hash, Magnet: magnet, FileIndex: -1})
-		}
-		if len(resp.Torrents) < 100 || page*100 >= resp.Count {
+		out = append(out, got...)
+		if len(got) < 100 || page*100 >= count {
 			break
 		}
 	}
+	eztvShows.Store(key, cachedShow{out, time.Now()})
 	return out, nil
+}
+
+func (p EZTV) page(ctx context.Context, id string, page int) ([]eztvTorrent, int, error) {
+	body, err := getWith(ctx, slowClient, join(p.BaseURL, "/api/get-torrents?"+url.Values{"imdb_id": {id}, "limit": {"100"}, "page": {strconv.Itoa(page)}}.Encode()), "lookee/0.1")
+	if err != nil {
+		return nil, 0, err
+	}
+	var resp struct {
+		Count    int `json:"torrents_count"`
+		Torrents []struct {
+			Title   string `json:"title"`
+			Hash    string `json:"hash"`
+			Magnet  string `json:"magnet_url"`
+			Seeds   int    `json:"seeds"`
+			Peers   int    `json:"peers"`
+			Size    string `json:"size_bytes"`
+			Season  string `json:"season"`
+			Episode string `json:"episode"`
+		} `json:"torrents"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, 0, err
+	}
+	out := make([]eztvTorrent, 0, len(resp.Torrents))
+	for _, t := range resp.Torrents {
+		s, _ := strconv.Atoi(t.Season)
+		e, _ := strconv.Atoi(t.Episode)
+		size, _ := strconv.ParseInt(t.Size, 10, 64)
+		magnet := t.Magnet
+		if magnet == "" {
+			magnet = MagnetFromHash(t.Hash, t.Title)
+		}
+		out = append(out, eztvTorrent{Result{Provider: "eztv", Title: t.Title, Size: size, Seeders: t.Seeds, Peers: t.Peers,
+			InfoHash: t.Hash, Magnet: magnet, FileIndex: -1}, s, e})
+	}
+	return out, resp.Count, nil
 }
 
 // ---- Torznab (Jackett, Prowlarr, …) ----

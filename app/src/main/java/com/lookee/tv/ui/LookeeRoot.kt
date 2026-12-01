@@ -7,6 +7,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.layout.onSizeChanged
 import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
+import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import android.app.Activity
@@ -223,12 +224,14 @@ fun LookeeRoot() {
                         .focusProperties { exit = { FocusRequester.Cancel } }
                         .focusGroup(),
                 ) {
-                    when (pushed) {
-                        is Route.Details -> DetailsScreen(pushed.titleId)
-                        is Route.Sources -> SourcesScreen(pushed.item)
-                        is Route.Buffering -> BufferingScreen(pushed.title, pushed.result, pushed.tmdbId, pushed.kind)
-                        Route.AddFolder -> AddFolderScreen()
-                        is Route.Player -> PlayerScreen(pushed.item)
+                    CompositionLocalProvider(LocalViewModelStoreOwner provides navigator.storeOwner(pushed)) {
+                        when (pushed) {
+                            is Route.Details -> DetailsScreen(pushed.titleId)
+                            is Route.Sources -> SourcesScreen(pushed.item, pushed.at)
+                            is Route.Buffering -> BufferingScreen(pushed)
+                            Route.AddFolder -> AddFolderScreen()
+                            is Route.Player -> PlayerScreen(pushed.item)
+                        }
                     }
                 }
             }
